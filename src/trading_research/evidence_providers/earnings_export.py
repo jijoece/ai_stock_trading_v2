@@ -206,9 +206,10 @@ def fetch_fmp_earnings(
             # leave the symbol remaining so the gap cannot pass silently into a build.
             failed[symbol] = "empty_response"
             continue
-        if not any(_report_date(raw, symbol) is not None for raw in payload):
-            # A non-empty list whose every element is the wrong symbol or lacks an ISO date (e.g. a
-            # schema change) carries no coverage either; treat it like an empty history.
+        if not _has_usable_row(payload, symbol):
+            # A non-empty list whose every element is the wrong symbol, lacks an ISO date (e.g. a
+            # schema change) or never has both EPS values carries no coverage either; treat it like
+            # an empty history.
             failed[symbol] = "no_usable_rows"
             continue
         _write_json(path, {
@@ -227,6 +228,22 @@ def _report_date(raw: object, symbol: str) -> date | None:
         return date.fromisoformat(str(raw.get("date")))
     except ValueError:
         return None
+
+
+def _is_eps(value: object) -> bool:
+    """A finite EPS number, whether freshly decoded (float) or re-read with Decimal floats."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return False
+    return Decimal(value).is_finite()
+
+
+def _has_usable_row(rows: list[Any], symbol: str) -> bool:
+    """At least one row for `symbol` with an ISO report date and both EPS values. Individual
+    rows short of that are dropped by the build; a history with none carries no coverage."""
+    return any(
+        _report_date(raw, symbol) is not None and _is_eps(raw.get("epsActual")) and _is_eps(raw.get("epsEstimated"))
+        for raw in rows
+    )
 
 
 def _remaining(symbols: list[str], raw_dir: Path, kind: str, refresh_before: datetime | None) -> int:
@@ -409,12 +426,13 @@ def build_earnings_rows(
             # coverage for the symbol; treat it like a missing file so the build gate sees it.
             empty_fmp.append(symbol)
             continue
-        if not any(_report_date(raw, symbol) is not None for raw in fmp["rows"]):
+        if not _has_usable_row(fmp["rows"], symbol):
             # Rows exist but none is usable (saved before the fetch refused such histories): no
-            # coverage, so the build gate must see it rather than drop the symbol as malformed rows.
+            # coverage, so the build gate must see it rather than drop the symbol row by row.
             unusable_fmp.append(symbol)
-            fmp_rows += len(fmp["rows"])
-            drops["malformed_row"] += len(fmp["rows"])
+            for raw in fmp["rows"]:
+                fmp_rows += 1
+                drops["malformed_row" if _report_date(raw, symbol) is None else "missing_eps"] += 1
             continue
         acceptances: list[datetime] | None = None
         sec_day: date | None = None  # New York date the SEC snapshot was taken

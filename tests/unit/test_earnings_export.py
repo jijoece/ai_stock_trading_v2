@@ -124,6 +124,21 @@ def test_fetch_fmp_history_without_usable_rows_is_a_failure_not_a_saved_file(tmp
     assert (again.failed, again.remaining, again.complete) == ({"AAA": "no_usable_rows"}, 1, False)
     assert (tmp_path / "fmp" / "AAA.json").read_bytes() == before
 
+def test_fetch_fmp_history_without_a_usable_eps_pair_is_a_failure_not_a_saved_file(tmp_path):
+    """Correctly dated rows whose EPS pair is never complete carry no coverage either."""
+    http = FakeHttp({
+        "AAA": [fmp_row("AAA", "2026-08-03")],
+        "BBB": [fmp_row("BBB", "2026-08-03", actual=None), fmp_row("BBB", "2026-05-01", estimate=None)],
+        "CCC": [fmp_row("CCC", "2026-08-03", actual=None, estimate=None), fmp_row("CCC", "2026-05-01", actual=True)],
+        "DDD": [fmp_row("DDD", "2026-11-30", actual=None), fmp_row("DDD", "2026-08-03", actual=-0.25, estimate=0)],
+    })
+    s = ex.fetch_fmp_earnings(http, ["AAA", "BBB", "CCC", "DDD"], tmp_path, api_key="k", max_requests=5, now=NOW)
+    assert s.failed == {"BBB": "no_usable_rows", "CCC": "no_usable_rows"}
+    assert (s.saved, s.remaining, s.complete) == (2, 2, False)
+    assert not (tmp_path / "fmp" / "BBB.json").exists() and not (tmp_path / "fmp" / "CCC.json").exists()
+    # A mixed history with one usable pair is saved whole; its null row is dropped later by the build.
+    assert len(json.loads((tmp_path / "fmp" / "DDD.json").read_text())["rows"]) == 2
+
 
 # -- fetch SEC -----------------------------------------------------------------
 
@@ -517,6 +532,43 @@ def test_cli_unusable_fmp_history_cannot_silently_narrow_the_universe(tmp_path):
     assert "error" not in accepted and accepted["kept"] == 1 and accepted["accepted_missing"] == ["BBB"]
     assert accepted["symbols_with_unusable_fmp_history"] == ["BBB"]
     assert [r.symbol for r in load_earnings_csv(out)] == ["AAA"]
+
+
+def test_cli_fmp_history_without_a_usable_eps_pair_cannot_silently_narrow_the_universe(tmp_path):
+    """AAA has a report; BBB's saved FMP file is correctly dated but never has both EPS values,
+    with a matching SEC filing, so only the EPS gap could remove it."""
+    raw = tmp_path / "raw"
+    symbols = tmp_path / "symbols.txt"
+    symbols.write_text("AAA\nBBB\n")
+    filings = [("8-K", "2.02", "2026-08-03T20:10:00.000Z"), ("8-K", "2.02", "2026-05-01T20:10:00.000Z")]
+    write_raw(raw, "AAA", [fmp_row("AAA", "2026-08-03")], filings)
+    write_raw(raw, "BBB", [fmp_row("BBB", "2026-08-03", actual=None),
+                           fmp_row("BBB", "2026-05-01", actual=None, estimate=None)], filings)
+    out = tmp_path / "e.csv"
+    out.write_text("previous snapshot\n")
+
+    def run_build(accept=None):
+        return build_earnings_csv_cli(mode="build", symbols_file=symbols, raw_dir=raw, out=out,
+                                      start=date(2026, 1, 1), end=date(2026, 12, 31), now=NOW, accept_missing=accept)
+
+    refused = run_build()
+    assert refused["error"]["code"] == "INCOMPLETE_RAW_DATA" and refused["missing"] == ["BBB"]
+    assert refused["summary"]["symbols_with_unusable_fmp_history"] == ["BBB"]
+    assert refused["summary"]["dropped"] == {"missing_eps": 2}
+    assert out.read_text() == "previous snapshot\n"
+    assert run_build(["CCC"])["error"]["code"] == "INCOMPLETE_RAW_DATA"  # the acknowledgement must be exact
+    assert out.read_text() == "previous snapshot\n"
+    accepted = run_build(["BBB"])
+    assert "error" not in accepted and accepted["kept"] == 1 and accepted["accepted_missing"] == ["BBB"]
+    assert [r.symbol for r in load_earnings_csv(out)] == ["AAA"]
+
+
+def test_build_mixed_history_with_one_usable_eps_pair_builds_normally(tmp_path):
+    filings = [("8-K", "2.02", "2026-08-03T20:10:00.000Z"), ("8-K", "2.02", "2026-05-01T20:10:00.000Z")]
+    write_raw(tmp_path, "AAA", [fmp_row("AAA", "2026-08-03"), fmp_row("AAA", "2026-05-01", estimate=None)], filings)
+    rows, summary = build(tmp_path, ["AAA"])
+    assert [(r.symbol, r.report_date) for r in rows] == [("AAA", date(2026, 8, 3))]
+    assert summary["symbols_with_unusable_fmp_history"] == [] and summary["dropped"] == {"missing_eps": 1}
 
 
 def test_cli_guards(tmp_path):

@@ -3111,8 +3111,9 @@ def build_earnings_csv_cli(
     `refresh_before` (a date) makes the fetch modes refetch saved files fetched before 00:00 UTC
     that day. A fetch result's `complete` is false while any requested symbol lacks a current file.
     `build` fails with `INCOMPLETE_RAW_DATA`, writing nothing, while any requested symbol lacks an
-    FMP or SEC raw file or has an empty FMP history, unless `accept_missing` names exactly those
-    symbols; the accepted exclusions are then recorded in the result.
+    FMP or SEC raw file or has an empty FMP history or one with no row carrying a report date and
+    both EPS values, unless `accept_missing` names exactly those symbols; the accepted exclusions
+    are then recorded in the result.
     Research data only: no broker, model call or scheduler.
     """
     from datetime import datetime as _dt
