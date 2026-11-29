@@ -3142,8 +3142,12 @@ def build_earnings_csv_cli(
                 if mode == "fetch-fmp":
                     if not fmp_api_key:
                         return _err("MISSING_CREDENTIALS", "fetch-fmp needs FMP_KEY in the environment or .env")
+                    # One transport attempt per counted request, so --max-requests bounds the real
+                    # number of calls against the daily quota and a 429 is never retried. A
+                    # transient failure is reported per symbol and picked up by a rerun.
                     http_client = HttpJsonClient(
                         base_headers={}, rate_limiter=MinIntervalRateLimiter(0.5), provider="fmp",
+                        max_attempts=1,
                     )
                 else:
                     if not sec_user_agent or "@" not in sec_user_agent:

@@ -10,7 +10,7 @@ scheduler or paper order is involved. Nothing here is financial advice.
 | Column | Source |
 |---|---|
 | `symbol`, `report_date`, `eps_actual`, `eps_estimate` | FMP `stable/earnings?symbol=...` (free plan: about four past quarters per symbol, no report timing) |
-| `timing`, `release_time` | Acceptance time of the SEC Form 8-K with Item 2.02 ("Results of Operations") filed on the report date. Before 09:30 ET is `am`; from 16:00 ET is `pm` |
+| `timing`, `release_time` | Acceptance time of the SEC Form 8-K with Item 2.02 ("Results of Operations") filed on the report date. Before 09:30 ET is `am`; from the session's scheduled close (16:00 ET, or 13:00 ET on an early-close day) is `pm` |
 | `fiscal_period` | `report-<report_date>` (FMP's free response has no fiscal period) |
 | `source`, `captured_at` | `fmp-free+sec-8k-2.02` and the time the FMP file was fetched |
 
@@ -31,8 +31,13 @@ or either EPS value is null.
   have been revised after the report. The backtest report already carries a
   point-in-time caveat.
 - **Daily request cap.** `fetch-fmp` stops after `--max-requests` (default
-  240) or at the first rate-limit response. Rerun it on later days: saved
-  symbols are skipped.
+  240) or at the first rate-limit response. It makes one HTTP attempt per
+  request, so `--max-requests` bounds the real number of calls; a transient
+  failure is reported under `failed` and retried by the next run. Rerun it on
+  later days: saved symbols are skipped, except an FMP file that holds no
+  usable rows, which is fetched again. Both fetches also stop, with
+  `stopped_reason: rate_limited`, when a request succeeded only after a
+  rate-limit response.
 
 ## Fetch results and exit codes
 

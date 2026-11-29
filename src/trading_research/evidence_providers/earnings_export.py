@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from ..evaluation.market_calendar import MARKET_TIMEZONE_NAME, is_trading_day
+from ..evaluation.market_calendar import MARKET_TIMEZONE_NAME, is_trading_day, regular_session_close
 from .errors import ProviderError, ProviderRateLimitedError
 from .sec_provider import _parse_accepted_at
 
@@ -58,7 +58,7 @@ SEC_RAW_SCHEMA = "sec-submissions-raw/v1"
 SOURCE_LABEL = "fmp-free+sec-8k-2.02"
 
 AM_BEFORE = time(9, 30)
-PM_FROM = time(16, 0)
+# A report is `pm` from the session's scheduled close (regular_session_close), 13:00 on early closes.
 EDGAR_OPENS = time(6, 0)  # EDGAR accepts filings 06:00-22:00 ET on business days
 EDGAR_CLOSES = time(22, 0)
 ACCEPTANCE_CONTRACT = "utc (sec_provider._parse_accepted_at)"
@@ -117,6 +117,39 @@ def _is_current(path: Path, refresh_before: datetime | None) -> bool:
     except (OSError, ValueError, KeyError, TypeError):
         return False
     return fetched.tzinfo is not None and fetched >= refresh_before
+
+
+def _is_done(raw_dir: Path, kind: str, symbol: str, refresh_before: datetime | None) -> bool:
+    """A requested symbol needs no fetch. An FMP file must also hold a usable row: an empty or
+    wholly unusable history (saved before such responses were refused) is work still to do, so
+    the fetch cannot report complete on a file the build will reject."""
+    path = _symbol_file(raw_dir, kind, symbol)
+    if not _is_current(path, refresh_before):
+        return False
+    if kind != "fmp":
+        return True
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8")).get("rows")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(rows, list) and _has_usable_row(rows, symbol)
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    """A rate limit raised directly, or as the cause of HttpJsonClient's bounded-retry
+    exhaustion (`RetryBoundExceededError` chained from `ProviderRateLimitedError`)."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, ProviderRateLimitedError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
+def _saw_rate_limit(meta: object) -> bool:
+    """A success that followed a 429 inside the client's retries still means the provider asked
+    us to slow down."""
+    return bool(getattr(meta, "rate_limited", False))
 
 
 def normalize_symbols(symbols: Iterable[str]) -> list[str]:
@@ -178,8 +211,7 @@ def fetch_fmp_earnings(
     failed: dict[str, str] = {}
     stopped: str | None = None
     for symbol in todo:
-        path = _symbol_file(raw_dir, "fmp", symbol)
-        if _is_current(path, refresh_before):
+        if _is_done(raw_dir, "fmp", symbol, refresh_before):
             already += 1
             continue
         if requested >= max_requests:
@@ -187,37 +219,46 @@ def fetch_fmp_earnings(
             break
         requested += 1
         try:
-            payload, _meta = http.get_json(
+            payload, meta = http.get_json(
                 FMP_EARNINGS_URL, params={"symbol": symbol, "apikey": api_key},
                 operation="fmp_earnings", symbol=symbol,
             )
-        except ProviderRateLimitedError:
-            stopped = "rate_limited"
-            break
         except ProviderError as exc:
+            if _is_rate_limit(exc):
+                stopped = "rate_limited"
+                break
             failed[symbol] = type(exc).__name__
             continue
-        if not isinstance(payload, list):
-            # FMP reports plan limits as a JSON object or plain text; keep only the shape.
-            failed[symbol] = "unexpected_response_shape"
-            continue
-        if not payload:
-            # No history at all is a coverage gap, not complete data: keep any previous file and
-            # leave the symbol remaining so the gap cannot pass silently into a build.
-            failed[symbol] = "empty_response"
-            continue
-        if not _has_usable_row(payload, symbol):
-            # A non-empty list whose every element is the wrong symbol, lacks an ISO date (e.g. a
-            # schema change) or never has both EPS values carries no coverage either; treat it like
-            # an empty history.
-            failed[symbol] = "no_usable_rows"
-            continue
-        _write_json(path, {
-            "schema": FMP_RAW_SCHEMA, "symbol": symbol,
-            "fetched_at": now.astimezone(timezone.utc).isoformat(), "rows": payload,
-        })
-        saved += 1
+        problem = _fmp_payload_problem(payload, symbol)
+        if problem is not None:
+            failed[symbol] = problem
+        else:
+            _write_json(_symbol_file(raw_dir, "fmp", symbol), {
+                "schema": FMP_RAW_SCHEMA, "symbol": symbol,
+                "fetched_at": now.astimezone(timezone.utc).isoformat(), "rows": payload,
+            })
+            saved += 1
+        if _saw_rate_limit(meta):
+            stopped = "rate_limited"
+            break
     return FetchSummary(requested, saved, already, failed, stopped, _remaining(todo, raw_dir, "fmp", refresh_before))
+
+
+def _fmp_payload_problem(payload: object, symbol: str) -> str | None:
+    """Why an FMP response cannot be saved as current coverage, or None if it can."""
+    if not isinstance(payload, list):
+        # FMP reports plan limits as a JSON object or plain text; keep only the shape.
+        return "unexpected_response_shape"
+    if not payload:
+        # No history at all is a coverage gap, not complete data: keep any previous file and
+        # leave the symbol remaining so the gap cannot pass silently into a build.
+        return "empty_response"
+    if not _has_usable_row(payload, symbol):
+        # A non-empty list whose every element is the wrong symbol, lacks an ISO date (e.g. a
+        # schema change) or never has both EPS values carries no coverage either; treat it like
+        # an empty history.
+        return "no_usable_rows"
+    return None
 
 
 def _report_date(raw: object, symbol: str) -> date | None:
@@ -248,7 +289,7 @@ def _has_usable_row(rows: list[Any], symbol: str) -> bool:
 
 def _remaining(symbols: list[str], raw_dir: Path, kind: str, refresh_before: datetime | None) -> int:
     """Every requested symbol still without a current raw file, whatever the reason."""
-    return sum(1 for s in symbols if not _is_current(_symbol_file(raw_dir, kind, s), refresh_before))
+    return sum(1 for s in symbols if not _is_done(raw_dir, kind, s, refresh_before))
 
 
 # -- step 2: SEC (network, no key) --------------------------------------------
@@ -261,13 +302,17 @@ def fetch_sec_submissions(
     """Save each symbol's recent SEC filings (form, items, acceptance time). The ticker index is
     fetched once per run. A saved symbol is refetched only if its file predates `refresh_before`."""
     _check_refresh_before(refresh_before)
-    todo = [s for s in normalize_symbols(symbols) if not _is_current(_symbol_file(raw_dir, "sec", s), refresh_before)]
+    todo = [s for s in normalize_symbols(symbols) if not _is_done(raw_dir, "sec", s, refresh_before)]
     already = len(normalize_symbols(symbols)) - len(todo)
     if not todo:
         return FetchSummary(0, 0, already, {}, None, 0)
     try:
-        index_payload, _meta = http.get_json(SEC_TICKER_INDEX_URL, operation="ticker_index", symbol="__ALL__")
-    except ProviderRateLimitedError:
+        index_payload, index_meta = http.get_json(SEC_TICKER_INDEX_URL, operation="ticker_index", symbol="__ALL__")
+    except ProviderError as exc:
+        if _is_rate_limit(exc):
+            return FetchSummary(1, 0, already, {}, "rate_limited", len(todo))
+        raise
+    if _saw_rate_limit(index_meta):
         return FetchSummary(1, 0, already, {}, "rate_limited", len(todo))
     if not isinstance(index_payload, dict):
         raise EarningsExportError("SEC ticker index response was not a JSON object")
@@ -286,25 +331,28 @@ def fetch_sec_submissions(
             continue
         requested += 1
         try:
-            payload, _meta = http.get_json(
+            payload, meta = http.get_json(
                 SEC_SUBMISSIONS_URL.format(cik10=cik), operation="submissions", symbol=symbol,
             )
-        except ProviderRateLimitedError:
-            return FetchSummary(requested, saved, already, failed, "rate_limited",
-                                _remaining(todo, raw_dir, "sec", refresh_before))
         except ProviderError as exc:
+            if _is_rate_limit(exc):
+                return FetchSummary(requested, saved, already, failed, "rate_limited",
+                                    _remaining(todo, raw_dir, "sec", refresh_before))
             failed[symbol] = type(exc).__name__
             continue
         recent = payload.get("filings", {}).get("recent") if isinstance(payload, dict) else None
         if not isinstance(recent, dict) or not all(isinstance(recent.get(f), list) for f in _SEC_FIELDS):
             failed[symbol] = "unexpected_response_shape"
-            continue
-        _write_json(_symbol_file(raw_dir, "sec", symbol), {
-            "schema": SEC_RAW_SCHEMA, "symbol": symbol, "cik": cik,
-            "fetched_at": now.astimezone(timezone.utc).isoformat(),
-            "recent": {f: recent[f] for f in _SEC_FIELDS},
-        })
-        saved += 1
+        else:
+            _write_json(_symbol_file(raw_dir, "sec", symbol), {
+                "schema": SEC_RAW_SCHEMA, "symbol": symbol, "cik": cik,
+                "fetched_at": now.astimezone(timezone.utc).isoformat(),
+                "recent": {f: recent[f] for f in _SEC_FIELDS},
+            })
+            saved += 1
+        if _saw_rate_limit(meta):
+            return FetchSummary(requested, saved, already, failed, "rate_limited",
+                                _remaining(todo, raw_dir, "sec", refresh_before))
     return FetchSummary(requested, saved, already, failed, None, _remaining(todo, raw_dir, "sec", refresh_before))
 
 
@@ -488,7 +536,7 @@ def build_earnings_rows(
             clock_time = accepted.time().replace(microsecond=0)
             if clock_time < AM_BEFORE:
                 timing = "am"
-            elif clock_time >= PM_FROM:
+            elif clock_time >= regular_session_close(day).time():
                 timing = "pm"
             else:
                 drops["released_during_session"] += 1

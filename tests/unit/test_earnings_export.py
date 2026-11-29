@@ -140,6 +140,98 @@ def test_fetch_fmp_history_without_a_usable_eps_pair_is_a_failure_not_a_saved_fi
     assert len(json.loads((tmp_path / "fmp" / "DDD.json").read_text())["rows"]) == 2
 
 
+def test_fetch_fmp_refetches_a_saved_file_without_usable_rows(tmp_path):
+    """Files saved before empty/unusable histories were refused are work to do, not complete."""
+    write_raw(tmp_path, "AAA", [])
+    write_raw(tmp_path, "BBB", [fmp_row("ZZZ", "2026-08-03")])
+    write_raw(tmp_path, "CCC", [fmp_row("CCC", "2026-08-03")])
+    http = FakeHttp({"AAA": [], "BBB": [fmp_row("BBB", "2026-08-03")]})
+    s = ex.fetch_fmp_earnings(http, ["AAA", "BBB", "CCC"], tmp_path, api_key="k", max_requests=5, now=LATER)
+    assert [c[1]["symbol"] for c in http.calls] == ["AAA", "BBB"]  # no refresh_before needed
+    assert (s.saved, s.already_saved, s.failed, s.remaining, s.complete) == (1, 1, {"AAA": "empty_response"}, 1, False)
+    assert json.loads((tmp_path / "fmp" / "AAA.json").read_text())["rows"] == []  # previous file kept
+    assert json.loads((tmp_path / "fmp" / "BBB.json").read_text())["fetched_at"] == LATER.isoformat()
+
+
+def _real_client(statuses, calls):
+    """The production HttpJsonClient over a mock transport serving `statuses` in order."""
+    import httpx
+
+    from trading_research.evidence_providers.http_client import HttpJsonClient
+    from trading_research.evidence_providers.rate_limits import MinIntervalRateLimiter
+
+    queue = list(statuses)
+
+    def handler(request):
+        calls.append(request.url.params.get("symbol") or request.url.path)
+        status = queue.pop(0)
+        sym = request.url.params.get("symbol", "")
+        return httpx.Response(status, json=[fmp_row(sym, "2026-08-03")] if status == 200 else {})
+
+    return lambda attempts: HttpJsonClient(
+        base_headers={}, rate_limiter=MinIntervalRateLimiter(0), transport=httpx.MockTransport(handler),
+        max_attempts=attempts, backoff_sleep_fn=lambda _s: None,
+    )
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_fetch_fmp_stops_on_a_real_client_429_wrapped_by_retry_exhaustion(tmp_path, attempts):
+    calls: list[str] = []
+    client = _real_client([200] + [429] * attempts + [200], calls)(attempts)
+    s = ex.fetch_fmp_earnings(client, ["AAA", "BBB", "CCC"], tmp_path, api_key="k", max_requests=5, now=NOW)
+    assert (s.saved, s.failed, s.stopped_reason, s.remaining) == (1, {}, "rate_limited", 2)
+    assert calls == ["AAA"] + ["BBB"] * attempts  # CCC is never requested
+
+
+def test_fetch_fmp_stops_after_a_429_that_a_retry_got_past(tmp_path):
+    calls: list[str] = []
+    client = _real_client([429, 200, 200], calls)(2)
+    s = ex.fetch_fmp_earnings(client, ["AAA", "BBB"], tmp_path, api_key="k", max_requests=5, now=NOW)
+    assert (s.saved, s.stopped_reason, s.remaining, calls) == (1, "rate_limited", 1, ["AAA", "AAA"])
+
+
+def test_cli_fmp_client_makes_one_attempt_per_counted_request(tmp_path, monkeypatch):
+    from trading_research.evidence_providers import http_client as hc
+
+    made: list[int] = []
+    real_init = hc.HttpJsonClient.__init__
+
+    def spy(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        made.append(self.max_attempts)
+
+    monkeypatch.setattr(hc.HttpJsonClient, "__init__", spy)
+    monkeypatch.setattr(hc.HttpJsonClient, "get_json", lambda self, *a, **k: (_ for _ in ()).throw(
+        ProviderRateLimitedError("limit")))
+    symbols = tmp_path / "symbols.txt"
+    symbols.write_text("AAA\n")
+    result = build_earnings_csv_cli(mode="fetch-fmp", symbols_file=symbols, raw_dir=tmp_path, fmp_api_key="k", now=NOW)
+    assert made == [1] and result["stopped_reason"] == "rate_limited"
+
+
+def test_fetch_sec_stops_on_a_wrapped_rate_limit(tmp_path):
+    from trading_research.evidence_providers.errors import RetryBoundExceededError
+
+    def wrapped():
+        try:
+            raise ProviderRateLimitedError("429")
+        except ProviderRateLimitedError as inner:
+            try:
+                raise RetryBoundExceededError("exhausted") from inner
+            except RetryBoundExceededError as outer:
+                return outer
+
+    index = {"0": {"ticker": "AAA", "cik_str": 12}, "1": {"ticker": "BBB", "cik_str": 13}}
+    http = FakeHttp({ex.SEC_TICKER_INDEX_URL: index,
+                     ex.SEC_SUBMISSIONS_URL.format(cik10="0000000012"): wrapped(),
+                     ex.SEC_SUBMISSIONS_URL.format(cik10="0000000013"): {"filings": {}}})
+    s = ex.fetch_sec_submissions(http, ["AAA", "BBB"], tmp_path, now=NOW)
+    assert (s.stopped_reason, s.failed, s.remaining, len(http.calls)) == ("rate_limited", {}, 2, 2)
+    http.responses[ex.SEC_TICKER_INDEX_URL] = wrapped()
+    s2 = ex.fetch_sec_submissions(http, ["AAA"], tmp_path, now=NOW)
+    assert (s2.stopped_reason, s2.remaining) == ("rate_limited", 1)
+
+
 # -- fetch SEC -----------------------------------------------------------------
 
 
@@ -254,6 +346,15 @@ def test_build_classifies_am_pm_and_drops_session_releases(tmp_path):
     ]
     assert summary["dropped"] == {"released_during_session": 1}
     assert summary["item_2_02_acceptance_hour_histogram_et"] == {"07": 1, "11": 1, "16": 1}
+
+
+def test_build_pm_starts_at_the_early_close(tmp_path):
+    """2025-11-28 and 2025-07-03 closed at 13:00 ET: 14:00 is after the close, 12:30 is not."""
+    write_raw(tmp_path, "AAA", [fmp_row("AAA", "2025-11-28")], [("8-K", "2.02", "2025-11-28T19:00:00.000Z")])
+    write_raw(tmp_path, "BBB", [fmp_row("BBB", "2025-07-03")], [("8-K", "2.02", "2025-07-03T16:30:00.000Z")])
+    rows, summary = build(tmp_path, ["AAA", "BBB"])
+    assert [(r.symbol, r.timing, r.release_time) for r in rows] == [("AAA", "pm", time(14, 0))]
+    assert summary["dropped"] == {"released_during_session": 1}
 
 
 @pytest.mark.parametrize(("stamp", "local"), [
