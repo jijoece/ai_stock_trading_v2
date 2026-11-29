@@ -79,9 +79,10 @@ Settled with the operator on 2026-11-28.
 | D18 | Circuit breaker | A 10% peak-to-trough drawdown of the `volatile_swing` paper book blocks new entries until the operator re-enables it. Exits and stops keep working. The existing 3% daily-loss pause and kill switch stay |
 | D19 | Paper soak exit | At least 3 months and 30 round trips; per-fill paper slippage within the backtest assumption; paper expectancy not below zero |
 | D20 | Engine changes | Opt-in `signal_exit` and `trailing_stop: false` settings, both off by default. Existing strategies' results stay byte-identical (regression test) |
-| D21 | Costs | Base `slippage_bps` 10 per side (proposed; to confirm in Step 3 review). Stop-triggered exits, including gap-through stops, pay 2× the base slippage |
+| D21 | Costs | Base `slippage_bps` 10 per side (confirmed 2026-11-28), set in the `volatile_swing` config only; the engine default stays 0. Stop-triggered exits, including gap-through stops, pay 2× the base slippage |
 | D22 | Documentation | This plan and an `INDEX.md` entry. No new ADR; ADR 0010 is unchanged |
 | D23 | Who runs what | The operator runs every credentialed step: Alpaca fetches, the tuning sweep, the out-of-sample run, scheduler activation. Claude writes the commands and runbook entries |
+| D24 | Asset classification | An operator-exported, versioned CSV of Alpaca assets (symbol, name, exchange, status, captured_at). ETFs, ETNs, leveraged or inverse products, and ADRs are excluded by name pattern, exchange, and status. A symbol missing from the CSV is excluded |
 
 ## 4. Strategy specification (v1)
 
