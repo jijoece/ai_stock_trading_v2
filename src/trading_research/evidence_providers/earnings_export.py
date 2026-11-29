@@ -206,12 +206,27 @@ def fetch_fmp_earnings(
             # leave the symbol remaining so the gap cannot pass silently into a build.
             failed[symbol] = "empty_response"
             continue
+        if not any(_report_date(raw, symbol) is not None for raw in payload):
+            # A non-empty list whose every element is the wrong symbol or lacks an ISO date (e.g. a
+            # schema change) carries no coverage either; treat it like an empty history.
+            failed[symbol] = "no_usable_rows"
+            continue
         _write_json(path, {
             "schema": FMP_RAW_SCHEMA, "symbol": symbol,
             "fetched_at": now.astimezone(timezone.utc).isoformat(), "rows": payload,
         })
         saved += 1
     return FetchSummary(requested, saved, already, failed, stopped, _remaining(todo, raw_dir, "fmp", refresh_before))
+
+
+def _report_date(raw: object, symbol: str) -> date | None:
+    """The report date of a structurally usable FMP row for `symbol`, else None."""
+    if not isinstance(raw, dict) or str(raw.get("symbol", "")).upper() != symbol:
+        return None
+    try:
+        return date.fromisoformat(str(raw.get("date")))
+    except ValueError:
+        return None
 
 
 def _remaining(symbols: list[str], raw_dir: Path, kind: str, refresh_before: datetime | None) -> int:
@@ -372,6 +387,7 @@ def build_earnings_rows(
     missing_fmp: list[str] = []
     missing_sec: list[str] = []
     empty_fmp: list[str] = []
+    unusable_fmp: list[str] = []
     rows: list[EarningsRow] = []
     fmp_rows = 0
     fmp_fetched: list[datetime] = []
@@ -393,6 +409,13 @@ def build_earnings_rows(
             # coverage for the symbol; treat it like a missing file so the build gate sees it.
             empty_fmp.append(symbol)
             continue
+        if not any(_report_date(raw, symbol) is not None for raw in fmp["rows"]):
+            # Rows exist but none is usable (saved before the fetch refused such histories): no
+            # coverage, so the build gate must see it rather than drop the symbol as malformed rows.
+            unusable_fmp.append(symbol)
+            fmp_rows += len(fmp["rows"])
+            drops["malformed_row"] += len(fmp["rows"])
+            continue
         acceptances: list[datetime] | None = None
         sec_day: date | None = None  # New York date the SEC snapshot was taken
         if sec_path.exists():
@@ -410,12 +433,8 @@ def build_earnings_rows(
         seen_dates: set[date] = set()
         for raw in fmp["rows"]:
             fmp_rows += 1
-            if not isinstance(raw, dict) or str(raw.get("symbol", "")).upper() != symbol:
-                drops["malformed_row"] += 1
-                continue
-            try:
-                day = date.fromisoformat(str(raw.get("date")))
-            except ValueError:
+            day = _report_date(raw, symbol)
+            if day is None:
                 drops["malformed_row"] += 1
                 continue
             if day >= today:
@@ -467,6 +486,7 @@ def build_earnings_rows(
         "no_matching_8k_with_one_on_adjacent_day": adjacent,
         "symbols_without_fmp_file": missing_fmp, "symbols_without_sec_file": missing_sec,
         "symbols_with_empty_fmp_history": empty_fmp,
+        "symbols_with_unusable_fmp_history": unusable_fmp,
         "fmp_fetched_at_span": _span(fmp_fetched), "sec_fetched_at_span": _span(sec_fetched),
         "item_2_02_acceptance_hour_histogram_et": dict(sorted(hours.items())),
     }

@@ -3172,6 +3172,7 @@ def build_earnings_csv_cli(
         missing = sorted(
             set(summary["symbols_without_fmp_file"]) | set(summary["symbols_without_sec_file"])
             | set(summary["symbols_with_empty_fmp_history"])
+            | set(summary["symbols_with_unusable_fmp_history"])
         )
         if missing != accepted:
             # An incomplete universe must never pass silently as a successful snapshot.
@@ -3179,7 +3180,7 @@ def build_earnings_csv_cli(
                 "error": {
                     "code": "INCOMPLETE_RAW_DATA",
                     "message": _bounded_message(
-                        f"requested symbols without an FMP or SEC raw file, or with an empty FMP history: {missing}; "
+                        f"requested symbols without an FMP or SEC raw file, or with an empty or unusable FMP history: {missing}; "
                         f"--accept-missing given: {accepted}. Finish both fetches, or pass "
                         "--accept-missing naming exactly the missing symbols."
                     ),

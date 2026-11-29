@@ -108,6 +108,23 @@ def test_fetch_fmp_empty_history_is_a_failure_not_a_saved_file(tmp_path):
     assert (tmp_path / "fmp" / "AAA.json").read_bytes() == before
 
 
+def test_fetch_fmp_history_without_usable_rows_is_a_failure_not_a_saved_file(tmp_path):
+    wrong_symbol = [fmp_row("ZZZ", "2026-08-03")]
+    bad_date = [fmp_row("BBB", "not-a-date"), "junk"]
+    http = FakeHttp({"AAA": [fmp_row("AAA", "2026-08-03")], "BBB": bad_date, "CCC": wrong_symbol})
+    s = ex.fetch_fmp_earnings(http, ["AAA", "BBB", "CCC"], tmp_path, api_key="k", max_requests=5, now=NOW)
+    assert (s.saved, s.remaining, s.complete) == (1, 2, False)
+    assert s.failed == {"BBB": "no_usable_rows", "CCC": "no_usable_rows"}
+    assert not (tmp_path / "fmp" / "BBB.json").exists() and not (tmp_path / "fmp" / "CCC.json").exists()
+    # A refresh that returns only unusable rows keeps the previous file.
+    before = (tmp_path / "fmp" / "AAA.json").read_bytes()
+    http.responses["AAA"] = wrong_symbol
+    again = ex.fetch_fmp_earnings(http, ["AAA"], tmp_path, api_key="k", max_requests=5, now=LATER,
+                                  refresh_before=datetime(2027, 2, 1, tzinfo=timezone.utc))
+    assert (again.failed, again.remaining, again.complete) == ({"AAA": "no_usable_rows"}, 1, False)
+    assert (tmp_path / "fmp" / "AAA.json").read_bytes() == before
+
+
 # -- fetch SEC -----------------------------------------------------------------
 
 
@@ -473,6 +490,32 @@ def test_cli_empty_fmp_history_cannot_silently_narrow_the_universe(tmp_path):
     accepted = run_build(["BBB"])
     assert "error" not in accepted and accepted["kept"] == 1 and accepted["accepted_missing"] == ["BBB"]
     assert accepted["symbols_with_empty_fmp_history"] == ["BBB"]
+    assert [r.symbol for r in load_earnings_csv(out)] == ["AAA"]
+
+
+def test_cli_unusable_fmp_history_cannot_silently_narrow_the_universe(tmp_path):
+    """AAA has a report; BBB's saved FMP file holds only a wrong-symbol and an invalid-date row."""
+    raw = tmp_path / "raw"
+    symbols = tmp_path / "symbols.txt"
+    symbols.write_text("AAA\nBBB\n")
+    filings = [("8-K", "2.02", "2026-08-03T20:10:00.000Z")]
+    write_raw(raw, "AAA", [fmp_row("AAA", "2026-08-03")], filings)
+    write_raw(raw, "BBB", [fmp_row("ZZZ", "2026-08-03"), fmp_row("BBB", "08/03/2026")], filings)
+    out = tmp_path / "e.csv"
+    out.write_text("previous snapshot\n")
+
+    def run_build(accept=None):
+        return build_earnings_csv_cli(mode="build", symbols_file=symbols, raw_dir=raw, out=out,
+                                      start=date(2026, 1, 1), end=date(2026, 12, 31), now=NOW, accept_missing=accept)
+
+    refused = run_build()
+    assert refused["error"]["code"] == "INCOMPLETE_RAW_DATA" and refused["missing"] == ["BBB"]
+    assert refused["summary"]["symbols_with_unusable_fmp_history"] == ["BBB"]
+    assert refused["summary"]["dropped"]["malformed_row"] == 2
+    assert out.read_text() == "previous snapshot\n"
+    accepted = run_build(["BBB"])
+    assert "error" not in accepted and accepted["kept"] == 1 and accepted["accepted_missing"] == ["BBB"]
+    assert accepted["symbols_with_unusable_fmp_history"] == ["BBB"]
     assert [r.symbol for r in load_earnings_csv(out)] == ["AAA"]
 
 
