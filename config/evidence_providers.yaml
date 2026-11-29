@@ -8,7 +8,7 @@ version: 1
 providers:
   sec:
     enabled: true              # no API key required — public SEC EDGAR endpoints only
-    user_agent_contact: "agentic-trading-desk-milestone6 research@example.com"
+    user_agent_contact: "agentic-trading-desk-milestone6 jijoece@gmail.com"
     request_timeout_seconds: 30
     max_attempts: 2
     min_request_interval_seconds: 0.15
