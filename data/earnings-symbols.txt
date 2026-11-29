@@ -1,0 +1,72 @@
+# Intraday earnings-gap universe (starter list; edit freely).
+# Liquid US large caps that tend to gap on earnings. One symbol per line.
+# Lines marked "# FMP free: n/a" failed fetch-fmp (ProviderRequestError) on
+# 2026-11-26, most likely because the FMP free plan does not cover them.
+# Mega-cap tech
+AAPL
+MSFT
+NVDA
+AMZN
+GOOGL
+META
+TSLA
+NFLX
+# AVGO  # FMP free: n/a
+# ORCL  # FMP free: n/a
+# Semis / hardware
+AMD
+INTC
+# MU    # FMP free: n/a
+# QCOM  # FMP free: n/a
+# AMAT  # FMP free: n/a
+# LRCX  # FMP free: n/a
+# MRVL  # FMP free: n/a
+# SMCI  # FMP free: n/a
+# DELL  # FMP free: n/a
+# Software / internet
+# CRM   # FMP free: n/a
+ADBE
+# NOW   # FMP free: n/a
+# INTU  # FMP free: n/a
+# SNOW  # FMP free: n/a
+PLTR
+# CRWD  # FMP free: n/a
+# PANW  # FMP free: n/a
+SHOP
+UBER
+# ABNB  # FMP free: n/a
+PYPL
+COIN
+# Consumer / retail
+WMT
+COST
+TGT
+# HD    # FMP free: n/a
+# LOW   # FMP free: n/a
+NKE
+SBUX
+# MCD   # FMP free: n/a
+# CMG   # FMP free: n/a
+# LULU  # FMP free: n/a
+# Financials
+JPM
+BAC
+GS
+# MS    # FMP free: n/a
+C
+WFC
+# Healthcare
+UNH
+# LLY   # FMP free: n/a
+JNJ
+PFE
+# MRK   # FMP free: n/a
+ABBV
+# Industrials / energy / other
+BA
+# CAT   # FMP free: n/a
+# DE    # FMP free: n/a
+GE
+XOM
+CVX
+DIS

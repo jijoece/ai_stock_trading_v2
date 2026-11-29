@@ -46,5 +46,6 @@ data/.dashboard_runtime/
 
 # Generated intraday earnings-gap backtest reports (never committed)
 reports/intraday-gap-*
+reports/tuning/*
 
 .DS_Store
