@@ -11,6 +11,13 @@ import time
 
 SLUG = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
 
+# Default arguments; command-line flags override these.
+DEFAULT_REPO = '.'
+DEFAULT_FEATURE = 'volatile-swing'
+DEFAULT_INTERVAL = 5.0
+DEFAULT_RUN_DIR = None  # None means <repo>/.feature-runs/<feature>
+DEFAULT_ONCE = False
+
 
 def load_object(path):
     value = json.loads(path.read_text(encoding='utf-8'))
@@ -109,12 +116,15 @@ def render(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--repo', default='.', help='Repository root (default: current directory)')
-    parser.add_argument('--feature', required=True, help='The feature name used to launch the run')
-    parser.add_argument('--interval', type=float, default=5, help='Seconds between refreshes (default: 5)')
-    parser.add_argument('--run-dir', help='Optional explicit directory containing state.json and manifest.json')
+    parser.add_argument('--repo', default=DEFAULT_REPO, help=f'Repository root (default: {DEFAULT_REPO})')
+    parser.add_argument('--feature', default=DEFAULT_FEATURE,
+                        help=f'The feature name used to launch the run (default: {DEFAULT_FEATURE})')
+    parser.add_argument('--interval', type=float, default=DEFAULT_INTERVAL,
+                        help=f'Seconds between refreshes (default: {DEFAULT_INTERVAL:g})')
+    parser.add_argument('--run-dir', default=DEFAULT_RUN_DIR,
+                        help='Optional explicit directory containing state.json and manifest.json')
     parser.add_argument('--runner', help=argparse.SUPPRESS)  # Accept old invocations; never execute this file.
-    parser.add_argument('--once', action='store_true', help='Show status once and exit')
+    parser.add_argument('--once', action='store_true', default=DEFAULT_ONCE, help='Show status once and exit')
     args = parser.parse_args()
     repo = Path(args.repo).expanduser().resolve()
     if not repo.is_dir():
