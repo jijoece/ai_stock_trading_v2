@@ -166,10 +166,16 @@ lists the exact sessions and results.
 
 - Probe and document Alpaca inactive-asset coverage: how many delisted US
   common stocks 2018–2026 have daily bars. Record the method and counts here.
-  **Status:** implemented, pending operator run. The probe is operator-run. The
-  method is in
+  **Status:** probed 2026-11-29 by the operator. The method is in
   [`runbooks/strategy-backtesting.md`](runbooks/strategy-backtesting.md#probe-inactive-asset-coverage-volatile-swing-step-1).
-  Counts: TODO (operator).
+  Counts:
+  - 1,093 inactive symbols in `data/alpaca-assets.csv` (captured
+    2026-11-29T07:08:23Z) pass the common-stock rules.
+  - A deterministic sample of 300 (`--limit 300`) was probed for the window
+    2018-01-01 to 2026-11-28. 139 have daily bars in the window (46.3%) and 161
+    have none.
+  - Extrapolated, about 500 delisted names would enter the backtest. Coverage is
+    partial, so every report keeps the survivorship caveat (D14).
 - A point-in-time screen implementing section 4.1, returning the eligible and
   ranked set per session with exclusion reasons.
 - Tests: no future bars used; ranking deterministic; delisted symbols stop

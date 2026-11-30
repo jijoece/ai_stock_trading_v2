@@ -77,7 +77,7 @@ def test_top_fraction_keeps_most_volatile_and_ranks_everyone_passing():
 
 @pytest.mark.parametrize(("n", "expected"), [(1, 1), (2, 1), (5, 1), (6, 2), (10, 2), (11, 3)])
 def test_cutoff_is_ceil_of_fraction_and_at_least_one(n, expected):
-    pads = {f"S{i:02d}": str(Decimal("0.005") * (i + 1)) for i in range(n)}
+    pads = {f"S{chr(65 + i)}": str(Decimal("0.005") * (i + 1)) for i in range(n)}
     data, assets = universe(pads)
     result = screen_session(LAST, data, assets)
     assert len(result.eligible) == expected
@@ -184,23 +184,23 @@ def test_history_threshold_is_a_parameter():
 def test_price_and_dollar_volume_floors():
     data, assets = universe({"AAA": "0.010", "BBB": "0.020"})
     data["CHEAP"] = bars("CHEAP", pad="0.05", close="9.99", volume=10_000_000)  # $99.9M, price < 10
-    data["THINLY"] = bars("THINLY", pad="0.05", close="50", volume=499_999)  # $24.99M
+    data["THNLY"] = bars("THNLY", pad="0.05", close="50", volume=499_999)  # $24.99M
     data["EDGE"] = bars("EDGE", pad="0.05", close="10", volume=2_500_000)  # exactly $25M, price == 10
-    for s in ("CHEAP", "THINLY", "EDGE"):
+    for s in ("CHEAP", "THNLY", "EDGE"):
         assets[s] = meta(s)
     result = screen_session(LAST, data, assets)
     assert result.exclusions["CHEAP"] == (vu.REASON_PRICE,)
-    assert result.exclusions["THINLY"] == (vu.REASON_DOLLAR_VOLUME,)
+    assert result.exclusions["THNLY"] == (vu.REASON_DOLLAR_VOLUME,)
     assert "EDGE" in result.ranks and "EDGE" in result.eligible
 
 
 def test_dollar_volume_uses_only_the_latest_twenty_sessions():
     data, assets = universe({"AAA": "0.010", "BBB": "0.020"})
-    recent_thin = bars("RECENT", pad="0.05", volume=100_000_000)[: HISTORY - 20] + bars(
-        "RECENT", pad="0.05", volume=1)[HISTORY - 20:]
-    data["RECENT"] = recent_thin
-    assets["RECENT"] = meta("RECENT")
-    assert screen_session(LAST, data, assets).exclusions["RECENT"] == (vu.REASON_DOLLAR_VOLUME,)
+    recent_thin = bars("RCNT", pad="0.05", volume=100_000_000)[: HISTORY - 20] + bars(
+        "RCNT", pad="0.05", volume=1)[HISTORY - 20:]
+    data["RCNT"] = recent_thin
+    assets["RCNT"] = meta("RCNT")
+    assert screen_session(LAST, data, assets).exclusions["RCNT"] == (vu.REASON_DOLLAR_VOLUME,)
 
 
 def test_multiple_failures_list_every_reason_in_stable_order():
@@ -227,9 +227,9 @@ def test_all_reason_codes_are_stable_strings():
         vu.REASON_STATUS: "unsupported_status", vu.REASON_NON_COMMON_NAME: "non_common_stock_name",
         vu.REASON_NO_BAR: "no_bar", vu.REASON_PRICE: "price_below_minimum",
         vu.REASON_DOLLAR_VOLUME: "dollar_volume_below_minimum", vu.REASON_HISTORY: "insufficient_history",
-        vu.REASON_NOT_TOP: "not_top_volatility",
+        vu.REASON_NOT_TOP: "not_top_volatility", vu.REASON_NON_TICKER_SYMBOL: "non_ticker_symbol",
     } == {k: k for k in (
-        "unknown_asset", "ambiguous_asset_rows", "not_us_equity_class", "unsupported_exchange",
+        "non_ticker_symbol", "unknown_asset", "ambiguous_asset_rows", "not_us_equity_class", "unsupported_exchange",
         "unsupported_status", "non_common_stock_name", "no_bar", "price_below_minimum",
         "dollar_volume_below_minimum", "insufficient_history", "not_top_volatility")}
 
@@ -301,6 +301,17 @@ def test_exchange_status_and_class_rules():
     assert asset_exclusions(None) == (vu.REASON_UNKNOWN_ASSET,)
 
 
+@pytest.mark.parametrize("symbol", ["004ESC018", "016CVR029", "09175M887", "292505104", "ABCDEF", "BRK.BCD", "AB-C", "a"])
+def test_non_ticker_symbols_are_excluded(symbol):
+    # Alpaca's inactive export holds CUSIP-style escrow/CVR placeholders that the bars API rejects.
+    assert asset_exclusions(meta(symbol, status="inactive")) == (vu.REASON_NON_TICKER_SYMBOL,)
+
+
+@pytest.mark.parametrize("symbol", ["A", "AAPL", "GOOGL", "BRK.B", "BF.A"])
+def test_ordinary_tickers_pass_the_symbol_rule(symbol):
+    assert asset_exclusions(meta(symbol)) == ()
+
+
 ASSET_HEADER = "symbol,name,exchange,status,class,tradable,marginable,shortable,fractionable,attributes,captured_at"
 
 
@@ -315,7 +326,7 @@ def test_load_asset_meta_from_fixture_export(tmp_path):
     path = write_assets(tmp_path, [
         f'aaa,"Alpha, Inc. Common Stock",NASDAQ,active,us_equity,True,True,True,True,has_options;overnight_tradable,{stamp}',
         f"DEAD,Dead Corp Common Stock,NYSE,inactive,us_equity,False,False,False,False,,{stamp}",
-        f"SPY1,Big Index ETF,ARCA,active,us_equity,True,True,True,True,,{stamp}",
+        f"SPYX,Big Index ETF,ARCA,active,us_equity,True,True,True,True,,{stamp}",
         f"OTCX,Otc Corp Common Stock,OTC,active,us_equity,True,False,False,False,,{stamp}",
         # reused symbol: a delisted stock and a newer ETF disagree -> ambiguous, fail closed
         f"REUS,Old Reuse Corp Common Stock,NYSE,inactive,us_equity,False,False,False,False,,{stamp}",
@@ -329,7 +340,7 @@ def test_load_asset_meta_from_fixture_export(tmp_path):
     assert loaded["AAA"] == AssetMeta("AAA", "Alpha, Inc. Common Stock", "NASDAQ", "active", "us_equity", stamp)
     assert asset_exclusions(loaded["AAA"]) == ()
     assert asset_exclusions(loaded["DEAD"]) == ()
-    assert asset_exclusions(loaded["SPY1"]) == (vu.REASON_EXCHANGE, vu.REASON_NON_COMMON_NAME)
+    assert asset_exclusions(loaded["SPYX"]) == (vu.REASON_EXCHANGE, vu.REASON_NON_COMMON_NAME)
     assert asset_exclusions(loaded["OTCX"]) == (vu.REASON_EXCHANGE,)
     assert asset_exclusions(loaded["REUS"]) == (vu.REASON_AMBIGUOUS_ASSET,)
     assert asset_exclusions(loaded["SAME"]) == ()

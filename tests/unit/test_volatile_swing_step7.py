@@ -824,12 +824,14 @@ def test_runbook_gives_the_exact_operator_commands_and_says_claude_does_not_run_
     assert "section 5.1" in lowered and "one out-of-sample run" in lowered
 
 
-def test_plan_section_5_1_is_still_unfilled_and_steps_1_to_5_are_marked_pending_operator_run():
+def test_plan_section_5_1_is_still_unfilled_and_steps_2_to_5_are_marked_pending_operator_run():
     text = PLAN.read_text()
     section = text[text.index("#### 5.1 Step 5 results"):text.index("### Step 6")]
     assert "Not yet run." in section
     body = text[text.index("## 5. Build steps"):text.index("## 6. Acceptance gate")]
-    assert body.lower().count("implemented, pending operator run") >= 5
+    assert body.lower().count("implemented, pending operator run") >= 4
+    step_1 = body[body.index("### Step 1"):body.index("### Step 2")]
+    assert "TODO" not in step_1 and "probed 2026-11-29" in step_1  # operator recorded the coverage counts
     assert "volatile_swing_step7" in body or "strategy-backtesting.md#volatile_swing-tuning" in body
 
 

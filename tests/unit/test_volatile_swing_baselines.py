@@ -141,17 +141,17 @@ def _meta(symbol, status="active", name="Acme Corp"):
 
 
 def test_survivorship_counts_delisted_names_with_bars_and_flags_thin_coverage():
-    bars = _closes("GONE1", [10.0] * 30)
-    meta = {"LIVE": _meta("LIVE"), "GONE1": _meta("GONE1", "inactive"), "GONE2": _meta("GONE2", "inactive"),
-            "GONE3": _meta("GONE3", "inactive"), "ETFX": _meta("ETFX", "inactive", "Some ETF Fund")}
+    bars = _closes("GONEA", [10.0] * 30)
+    meta = {"LIVE": _meta("LIVE"), "GONEA": _meta("GONEA", "inactive"), "GONEB": _meta("GONEB", "inactive"),
+            "GONEC": _meta("GONEC", "inactive"), "ETFX": _meta("ETFX", "inactive", "Some ETF Fund")}
     start, end = bars[0].session_date, bars[-1].session_date
-    thin = survivorship_coverage(meta, {"GONE1": bars}, start, end)
+    thin = survivorship_coverage(meta, {"GONEA": bars}, start, end)
     assert thin["delisted_names_included"] == 1
     assert thin["inactive_common_stock_candidates"] == 3  # the ETF-named row is excluded
     assert thin["thin"] is True and "thin" in thin["caveat"].lower()
     covered = survivorship_coverage(
-        meta, {s: _closes(s, [10.0] * 30) for s in ("GONE1", "GONE2")}, start, end,
-        universe={bars[5].session_date: _screen(bars[5].session_date, ["GONE1", "LIVE"])},
+        meta, {s: _closes(s, [10.0] * 30) for s in ("GONEA", "GONEB")}, start, end,
+        universe={bars[5].session_date: _screen(bars[5].session_date, ["GONEA", "LIVE"])},
     )
     assert covered["delisted_names_included"] == 2 and covered["thin"] is False
     assert covered["delisted_names_ever_in_universe"] == 1

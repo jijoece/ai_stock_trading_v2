@@ -9,13 +9,13 @@ decisions: [`../historical-backtesting-plan.md`](../historical-backtesting-plan.
 
 ```bash
 # Offline, synthetic data (pipeline check; says nothing about any real market)
-python -m trading_research.cli backtest-strategy --strategy momentum_breakout \
+python3 -m trading_research.cli backtest-strategy --strategy momentum_breakout \
   --symbols AAA,BBB,CCC --start 2023-01-03 --end 2024-12-31 --initial-cash 100000 \
   --data-source fixture --db /tmp/backtest.sqlite3
 
 # Real Alpaca daily bars. The first run fetches and writes the snapshot; later runs
 # read only the snapshot, offline.
-python -m trading_research.cli backtest-strategy --strategy momentum_breakout \
+python3 -m trading_research.cli backtest-strategy --strategy momentum_breakout \
   --symbols SYM1,SYM2 --start 2022-01-03 --end 2025-12-31 --initial-cash 100000 \
   --data-source alpaca --snapshot data/backtests/mb-2022-2025.snapshot.json \
   --split-date 2024-12-31 --cost-grid 0,10,25
@@ -124,23 +124,27 @@ from Alpaca `GET /v2/assets`, `us_equity`, active and inactive). Alpaca has no E
 flag, so `trading_research.backtesting.volatile_universe` excludes by exchange
 (NASDAQ, NYSE, AMEX only), status, and name patterns (ETF, ETN, Fund, Trust, ProShares,
 Direxion, 2x/3x, Ultra, Leveraged, Inverse, ADR, ADS, Depositary, plus warrants, rights,
-units, notes, preferred). A symbol absent from the export, or whose rows disagree, is
+units, notes, preferred). A symbol that is not an exchange ticker (1–5 capitals with an
+optional one- or two-letter class suffix such as `BRK.B`) is excluded as `non_ticker_symbol`.
+That covers CUSIP-style escrow and CVR placeholders (`004ESC018`), `_DELISTED` aliases, and
+preferred lines (`AHL.PRD`), which the bars API rejects or which are not common stock. A
+symbol absent from the export, or whose rows disagree, is
 excluded.
 
 ```bash
 # 1. Offline: inactive candidates that pass the common-stock rules. Add --limit 300 for a
 #    deterministic, evenly spread sample first (each symbol is one API call, ~0.35 s apart).
-.venv/bin/python scripts/probe_inactive_asset_coverage.py candidates \
+.venv/bin/python3 scripts/probe_inactive_asset_coverage.py candidates \
   --assets-csv data/alpaca-assets.csv --out /tmp/inactive-candidates.txt
 
 # 2. OPERATOR ONLY, credentialed: fetch daily bars per candidate; writes per-symbol
 #    first/last/bar counts. Provider error text is never stored, only the exception type.
-.venv/bin/python scripts/probe_inactive_asset_coverage.py fetch \
+.venv/bin/python3 scripts/probe_inactive_asset_coverage.py fetch \
   --candidates /tmp/inactive-candidates.txt --start 2018-01-01 --end 2026-11-28 \
   --out /tmp/inactive-coverage.json
 
 # 3. Offline: count candidates with bars in the window.
-.venv/bin/python scripts/probe_inactive_asset_coverage.py summarize \
+.venv/bin/python3 scripts/probe_inactive_asset_coverage.py summarize \
   --candidates /tmp/inactive-candidates.txt --coverage /tmp/inactive-coverage.json \
   --start 2018-01-01 --end 2026-11-28
 ```
@@ -153,7 +157,7 @@ survivorship caveat (plan D14); it is not a code decision.
 The screen itself (`screen_session` / `screen_universe`) is offline and reads only bars
 dated on or before the session; each symbol's exclusion reasons are stable codes
 (`unknown_asset`, `ambiguous_asset_rows`, `not_us_equity_class`, `unsupported_exchange`,
-`unsupported_status`, `non_common_stock_name`, `no_bar`, `price_below_minimum`,
+`unsupported_status`, `non_common_stock_name`, `non_ticker_symbol`, `no_bar`, `price_below_minimum`,
 `dollar_volume_below_minimum`, `insufficient_history`, `not_top_volatility`).
 
 ## volatile_swing scanner and config (volatile-swing Step 2)
@@ -248,7 +252,7 @@ end before the last session or have no bars; they are kept or skipped, never fat
 other symbol must have a bar on the last closed session. The file is never overwritten.
 
 ```bash
-.venv/bin/python scripts/volatile_swing_step7.py fetch \
+.venv/bin/python3 scripts/volatile_swing_step7.py fetch \
   --assets-csv data/alpaca-assets.csv \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --start 2018-01-01 --freeze-date "$FREEZE_DATE"
@@ -265,7 +269,7 @@ Sharpe among configurations with at least 100 trades; if none qualifies the resu
 nothing can be frozen (record that in section 5.1).
 
 ```bash
-.venv/bin/python scripts/volatile_swing_step7.py sweep \
+.venv/bin/python3 scripts/volatile_swing_step7.py sweep \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --assets-csv data/alpaca-assets.csv \
   --earnings-csv data/earnings.csv \
@@ -282,7 +286,7 @@ Never tune on, or look at, out-of-sample results before this commit.
 cp reports/volatile-swing/volatile-swing-frozen.template.json config/volatile-swing-frozen.json
 git add config/volatile-swing-frozen.json
 git commit -m "Freeze volatile_swing parameters before the out-of-sample run"
-.venv/bin/python scripts/volatile_swing_step7.py check-freeze \
+.venv/bin/python3 scripts/volatile_swing_step7.py check-freeze \
   --frozen-params config/volatile-swing-frozen.json
 ```
 
@@ -299,7 +303,7 @@ identical one or a different seed or configuration. A `pending` entry (an interr
 can only be completed by the identical run. Run it once.
 
 ```bash
-.venv/bin/python scripts/volatile_swing_step7.py oos \
+.venv/bin/python3 scripts/volatile_swing_step7.py oos \
   --frozen-params config/volatile-swing-frozen.json \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --assets-csv data/alpaca-assets.csv \

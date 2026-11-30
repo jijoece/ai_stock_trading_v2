@@ -47,6 +47,7 @@ REASON_NOT_US_EQUITY = "not_us_equity_class"
 REASON_EXCHANGE = "unsupported_exchange"
 REASON_STATUS = "unsupported_status"
 REASON_NON_COMMON_NAME = "non_common_stock_name"
+REASON_NON_TICKER_SYMBOL = "non_ticker_symbol"
 REASON_NO_BAR = "no_bar"
 REASON_PRICE = "price_below_minimum"
 REASON_DOLLAR_VOLUME = "dollar_volume_below_minimum"
@@ -65,6 +66,11 @@ _NON_COMMON_NAME = re.compile(
     r"|debentures?|contra|certificates?|cert|bonds?)\b",
     re.IGNORECASE,
 )
+
+# An exchange ticker: 1-5 capitals, optionally a one- or two-letter class suffix (BRK.B).
+# Alpaca's inactive export also holds CUSIP-style placeholders (004ESC018, 016CVR029)
+# for escrow and CVR entries; the bars API rejects them, so they never enter the universe.
+_TICKER_SYMBOL = re.compile(r"[A-Z]{1,5}(?:\.[A-Z]{1,2})?")
 
 
 @dataclass(frozen=True)
@@ -86,6 +92,8 @@ def asset_exclusions(meta: AssetMeta | None) -> tuple[str, ...]:
         return (REASON_UNKNOWN_ASSET,)
     if meta.ambiguous:
         return (REASON_AMBIGUOUS_ASSET,)
+    if not _TICKER_SYMBOL.fullmatch(meta.symbol):
+        return (REASON_NON_TICKER_SYMBOL,)
     reasons: list[str] = []
     if meta.asset_class.strip().lower() != "us_equity":
         reasons.append(REASON_NOT_US_EQUITY)
