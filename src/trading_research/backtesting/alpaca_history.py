@@ -17,7 +17,7 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -166,9 +166,13 @@ def _normalize_symbols(symbols: tuple[str, ...]) -> tuple[str, ...]:
 def fetch_snapshot(
     client: PriceHistoryClient, *, symbols: tuple[str, ...], start: date, end: date,
     adjustment: str, as_of: datetime, warmup_sessions: int = DEFAULT_WARMUP_SESSIONS,
-    provider: str = SNAPSHOT_PROVIDER,
+    provider: str = SNAPSHOT_PROVIDER, delisted: Collection[str] = (),
 ) -> HistoricalSnapshot:
-    """Fetch warm-up + requested history for every symbol; fails closed on any gap."""
+    """Fetch warm-up + requested history for every symbol; fails closed on any gap.
+
+    `delisted` names symbols the caller knows are delisted (volatile_swing keeps them for survivorship): such a
+    symbol may end before the last closed session, and one with no history in the range is left out of the
+    snapshot instead of failing the fetch. Every other symbol is checked exactly as before."""
     _check_adjustment(adjustment)
     _check_provider(provider)
     if as_of.tzinfo is None:
@@ -177,6 +181,7 @@ def fetch_snapshot(
         raise BacktestError("snapshot end must not precede start")
     fetch_start = warmup_start(start, warmup_sessions)
     names = _normalize_symbols(symbols)
+    exempt = frozenset(_normalize_symbols(tuple(delisted))) if delisted else frozenset()
     bars_by_symbol: dict[str, tuple[HistoricalBar, ...]] = {}
     for symbol in names:
         try:
@@ -197,9 +202,12 @@ def fetch_snapshot(
             raise BacktestError(f"{symbol}: bars are not strictly ordered by session date")
         if any(bar.symbol != symbol for bar in known):
             raise BacktestError(f"{symbol}: provider returned bars for a different symbol")
+        if not known and symbol in exempt:
+            continue
         if not known:
             raise BacktestError(f"no history returned for {symbol} between {fetch_start} and {end}")
-        _require_terminal_session(symbol, known, _last_closed_session(as_of, end))
+        if symbol not in exempt:
+            _require_terminal_session(symbol, known, _last_closed_session(as_of, end))
         bars_by_symbol[symbol] = known
     return _build_snapshot(
         provider=provider, adjustment=adjustment, fetch_start=fetch_start, end=end,
@@ -368,6 +376,7 @@ def _require_terminal_session(
 
 def _require_complete_for(
     snapshot: HistoricalSnapshot, *, symbols: tuple[str, ...], end: date, as_of: datetime,
+    delisted: Collection[str] = (),
 ) -> None:
     """Refuse a snapshot fetched before sessions that have closed since.
 
@@ -381,16 +390,22 @@ def _require_complete_for(
             f"snapshot was fetched at {snapshot.fetched_as_of.isoformat()}, before every session up to "
             f"{end} had closed, so later sessions are missing; move the file aside to refetch"
         )
+    exempt = frozenset(s.strip().upper() for s in delisted)
     for symbol in symbols:
-        _require_terminal_session(symbol, snapshot.bars_by_symbol[symbol], fetched_terminal)
+        if symbol not in exempt:
+            _require_terminal_session(symbol, snapshot.bars_by_symbol[symbol], fetched_terminal)
 
 
 def load_or_fetch_snapshot(
     path: Path | str, *, client_factory: Callable[[], PriceHistoryClient], symbols: tuple[str, ...],
     start: date, end: date, adjustment: str, as_of: datetime,
     warmup_sessions: int = DEFAULT_WARMUP_SESSIONS, provider: str = SNAPSHOT_PROVIDER,
+    delisted: Collection[str] = (),
 ) -> HistoricalSnapshot:
-    """Read `path` if it exists (never touching credentials); otherwise fetch once and write it."""
+    """Read `path` if it exists (never touching credentials); otherwise fetch once and write it.
+
+    `delisted` is passed to `fetch_snapshot` and relaxes, for those symbols only, the last-session and
+    presence checks when reading (see `fetch_snapshot`)."""
     _check_adjustment(adjustment)
     _check_provider(provider)
     target = Path(path)
@@ -403,7 +418,8 @@ def load_or_fetch_snapshot(
             raise BacktestError(
                 f"snapshot adjustment {snapshot.adjustment!r} differs from requested {adjustment!r}"
             )
-        missing = sorted(set(names) - set(snapshot.symbols))
+        exempt = {s.strip().upper() for s in delisted}
+        missing = sorted(set(names) - set(snapshot.symbols) - exempt)
         if missing:
             raise BacktestError(f"snapshot is missing requested symbols: {missing}")
         if snapshot.fetch_start > warmup_start(start, warmup_sessions) or snapshot.end < end:
@@ -411,11 +427,11 @@ def load_or_fetch_snapshot(
                 f"snapshot coverage {snapshot.fetch_start}..{snapshot.end} does not cover the "
                 f"requested warm-up and range ending {end}"
             )
-        _require_complete_for(snapshot, symbols=names, end=end, as_of=as_of)
+        _require_complete_for(snapshot, symbols=names, end=end, as_of=as_of, delisted=delisted)
         return snapshot
     snapshot = fetch_snapshot(
         client_factory(), symbols=names, start=start, end=end, adjustment=adjustment,
-        as_of=as_of, warmup_sessions=warmup_sessions, provider=provider,
+        as_of=as_of, warmup_sessions=warmup_sessions, provider=provider, delisted=delisted,
     )
     write_snapshot(target, snapshot)
     return snapshot

@@ -9,7 +9,7 @@ Alpaca snapshot must be fetched. Signals are replayed point-in-time
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -93,15 +93,17 @@ def build_strategy(strategy_id: str, config_path: Path | str | None) -> Candidat
 
 def acquire_snapshot(
     *, data_source: str, snapshot_path: Path | str | None, symbols: tuple[str, ...], start: date, end: date,
-    adjustment: str, env: Mapping[str, str] | None, now: datetime,
+    adjustment: str, env: Mapping[str, str] | None, now: datetime, delisted: Collection[str] = (),
 ) -> HistoricalSnapshot:
+    """`delisted` (default none) exempts those symbols from the final-session and presence checks; only a
+    survivorship-aware research runner passes it, so delisted names can stay in its universe."""
     as_of = min(datetime.combine(end, time(23, 59, 59), tzinfo=timezone.utc), now)
     if data_source == "fixture":
         if snapshot_path is None:
             return build_fixture_snapshot(symbols=symbols, start=start, end=end, adjustment=adjustment, as_of=as_of)
         return load_or_fetch_snapshot(
             snapshot_path, client_factory=FixtureHistoryClient, symbols=symbols, start=start, end=end,
-            adjustment=adjustment, as_of=as_of, provider=FIXTURE_PROVIDER,
+            adjustment=adjustment, as_of=as_of, provider=FIXTURE_PROVIDER, delisted=delisted,
         )
     if snapshot_path is None:
         raise BacktestError(
@@ -109,7 +111,7 @@ def acquire_snapshot(
         )
     return load_or_fetch_snapshot(
         snapshot_path, client_factory=lambda: alpaca_client_from_environment(env), symbols=symbols,
-        start=start, end=end, adjustment=adjustment, as_of=as_of, provider=SNAPSHOT_PROVIDER,
+        start=start, end=end, adjustment=adjustment, as_of=as_of, provider=SNAPSHOT_PROVIDER, delisted=delisted,
     )
 
 

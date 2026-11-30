@@ -109,6 +109,229 @@ credentials or raw provider output.
 - Never tune thresholds on the out-of-sample window.
 - Fixture data is synthetic. Do not quote its numbers as performance.
 
+## Probe inactive-asset coverage (volatile-swing Step 1)
+
+Operator-run. It answers one question for [`../volatile-swing-plan.md`](../volatile-swing-plan.md)
+(D14): how many delisted US common stocks have Alpaca daily bars between 2018 and
+today. Only the `fetch` step calls Alpaca (market-data GET; no broker, no order
+endpoint) and it reads `ALPACA_MARKET_DATA_API_KEY` / `ALPACA_MARKET_DATA_API_SECRET`
+from the environment when you run it. The other steps are offline. Claude never runs
+this; record the counts in the plan's Step 1 section yourself.
+
+The asset export is `data/alpaca-assets.csv`
+(columns `symbol,name,exchange,status,class,tradable,marginable,shortable,fractionable,attributes,captured_at`,
+from Alpaca `GET /v2/assets`, `us_equity`, active and inactive). Alpaca has no ETF or ADR
+flag, so `trading_research.backtesting.volatile_universe` excludes by exchange
+(NASDAQ, NYSE, AMEX only), status, and name patterns (ETF, ETN, Fund, Trust, ProShares,
+Direxion, 2x/3x, Ultra, Leveraged, Inverse, ADR, ADS, Depositary, plus warrants, rights,
+units, notes, preferred). A symbol absent from the export, or whose rows disagree, is
+excluded.
+
+```bash
+# 1. Offline: inactive candidates that pass the common-stock rules. Add --limit 300 for a
+#    deterministic, evenly spread sample first (each symbol is one API call, ~0.35 s apart).
+.venv/bin/python scripts/probe_inactive_asset_coverage.py candidates \
+  --assets-csv data/alpaca-assets.csv --out /tmp/inactive-candidates.txt
+
+# 2. OPERATOR ONLY, credentialed: fetch daily bars per candidate; writes per-symbol
+#    first/last/bar counts. Provider error text is never stored, only the exception type.
+.venv/bin/python scripts/probe_inactive_asset_coverage.py fetch \
+  --candidates /tmp/inactive-candidates.txt --start 2018-01-01 --end 2026-11-28 \
+  --out /tmp/inactive-coverage.json
+
+# 3. Offline: count candidates with bars in the window.
+.venv/bin/python scripts/probe_inactive_asset_coverage.py summarize \
+  --candidates /tmp/inactive-candidates.txt --coverage /tmp/inactive-coverage.json \
+  --start 2018-01-01 --end 2026-11-28
+```
+
+Both output files refuse to overwrite. `summarize` prints `candidates`, `probed`,
+`with_bars_in_window`, `without_bars_in_window` and `coverage_fraction`. If a sample was
+probed, say so when recording the counts. Thin coverage means the report keeps the
+survivorship caveat (plan D14); it is not a code decision.
+
+The screen itself (`screen_session` / `screen_universe`) is offline and reads only bars
+dated on or before the session; each symbol's exclusion reasons are stable codes
+(`unknown_asset`, `ambiguous_asset_rows`, `not_us_equity_class`, `unsupported_exchange`,
+`unsupported_status`, `non_common_stock_name`, `no_bar`, `price_below_minimum`,
+`dollar_volume_below_minimum`, `insufficient_history`, `not_top_volatility`).
+
+## volatile_swing scanner and config (volatile-swing Step 2)
+
+`config/strategies.yaml` has a `volatile_swing:` block and
+`strategy_controls.volatile_swing: {mode: backtest}`. The loader refuses `paper`,
+`shadow` and `live` for it and the global `activation_stage` is unchanged; the
+strategy is not in `SUPPORTED_STRATEGIES`, the selector or the paper bridge. The
+first five keys are the tuning grid and the committed values are placeholders, not a
+chosen winner. `enabled_setups` (`[A]`, `[B]` or `[A, B]`) lets one grid configuration
+run a single setup; when both are enabled and both fire, setup A wins.
+
+The scanner (`strategies/volatile_swing.py`) is evaluated as of `context.now`: bars
+not yet available are ignored, and indicators read a bounded trailing window. The
+signal carries the setup and exit rule as reason codes (`setup:A`,
+`signal_exit:close_above_sma_5`, `signal_exit:range_midpoint`, `signal_exit:range_top`)
+and, for setup B, the range exit level frozen at the signal (`exit_level`).
+Earnings coverage is per symbol (`earnings_inputs` over `load_earnings_csv` rows): a
+symbol with no row in the CSV is excluded, and a report date from the signal session
+through `maximum_holding_days + 1` trading sessions later blocks entry. Thin coverage
+shows up as `earnings_not_covered` exclusions in the reason codes.
+
+## Engine options for volatile_swing (volatile-swing Step 3)
+
+`BacktestConfiguration` has opt-in options, all defaulting to the legacy behaviour and
+added to the configuration hash only when non-default (existing run IDs do not change;
+`tests/unit/test_backtest_engine_golden.py` pins momentum_breakout, mean_reversion and
+event_catalyst results captured before the change): `trailing_stop=False` (the stop is
+never ratcheted), `use_target=False` (no target), `max_open_positions` (extra entries are
+rejected as `MAX_OPEN_POSITIONS`), `max_symbol_equity_fraction` (caps position notional)
+and `stop_slippage_multiplier` (scales `slippage_bps` on `STOP` and `STOP_GAP` exits only).
+`EntrySignal.signal_exit` is a close-based rule judged after each close the position is
+held through, including the entry session's close, and executed at the next open with
+reason `SIGNAL_EXIT`. Exit order per session: `STOP_GAP`, `STOP`, `SIGNAL_EXIT`, time.
+`volatile_swing_backtest_configuration()` builds the engine configuration (10 bps base
+slippage, 2x on stop exits, fixed ATR stop, no target) from the `volatile_swing:` block;
+the engine's own `slippage_bps` default stays 0. When several signals compete for the last
+slot in one session the engine takes them in `signal_id` order, not by ATR rank.
+
+## Baselines, gate and report for volatile_swing (volatile-swing Step 4)
+
+`trading_research.backtesting.volatile_swing_report.run_volatile_swing_report()` is the
+backtest-only runner entry (it is not in `SUPPORTED_STRATEGIES` and has no CLI flag, so
+the generic `backtest-strategy` reports are unchanged). It calls
+`load_volatile_swing_config`, which refuses any mode but `backtest`, then reads only a
+snapshot (`data_source="fixture"` offline, or `"alpaca"` with an operator-fetched
+snapshot), `data/alpaca-assets.csv` and the earnings CSV. For each setup it runs the
+out-of-sample window; it also runs all ten grid configurations (`GRID_IDS`, e.g.
+`A_rsi10_sma5`, `B_frac0.20_midpoint`) in sample, SPY buy-and-hold, the seeded
+random-entry baseline (200 runs by default, seed derived by SHA-256 so it reproduces
+anywhere), `mean_reversion` and the equal-weight universe as context. `render_json` and
+`render_markdown` give the deterministic report files.
+
+Report contents: per-setup metrics, exit reasons (`SIGNAL_EXIT`, `STOP`, `STOP_GAP`,
+`TIME`), survivorship coverage (delisted names included and a thin-coverage caveat),
+the ten in-sample results, and the gate verdict from `evaluate_gate()` per setup: at
+least 100 trades, expectancy above zero after costs, Sharpe above SPY, Sharpe above the
+random-entry 95th percentile, maximum drawdown at most 20%. A missing value fails its
+check. Sharpe is the sqrt(252)-annualised mean over sample standard deviation of
+consecutive-session equity returns, risk-free rate zero, computed identically for the
+strategy, SPY and every random run. The context baselines never decide the gate.
+Running it against real data (fetch, sweep, freeze, single out-of-sample run) is
+operator-only and belongs to Step 5.
+
+## volatile_swing tuning, freeze and single out-of-sample run (volatile-swing Step 5)
+
+**The operator runs every command in this section. Claude does not run any of them**: the
+fetch is credentialed, the sweep and the out-of-sample run decide the strategy's fate, and
+committing the freeze is the operator's act. The tooling is
+`trading_research.backtesting.volatile_swing_step7` (entry `scripts/volatile_swing_step7.py`);
+it reuses the lock, atomic write and `committed_revision` helpers of
+`intraday_gap_step7`, and leaves the earnings-gap CLI and ledger unchanged. It is not wired
+to the generic `backtest-strategy` command, the selector or the paper bridge, and the
+loader still refuses any `volatile_swing` mode except `backtest`. Plan:
+[`../volatile-swing-plan.md`](../volatile-swing-plan.md) Step 5. Research output only,
+not financial advice.
+
+Windows (fixed by the plan): in-sample 2018-01-01 to 2023-12-31; out-of-sample 2024-01-01
+to the freeze date. Pick the freeze date first: a session that has already closed, on or
+after 2024-01-01, and the day you will commit the freeze.
+
+```bash
+export FREEZE_DATE=YYYY-MM-DD    # the closed session that ends the out-of-sample window
+```
+
+**(a) Fetch the Alpaca snapshot** (OPERATOR ONLY, credentialed; Alpaca market-data GET, no
+broker or order endpoint; reads `ALPACA_MARKET_DATA_API_KEY` / `ALPACA_MARKET_DATA_API_SECRET`
+from the environment). One call per symbol, about 0.35 s apart, so a full export takes a
+long time and nothing is written until it finishes. It takes the common-stock candidates
+of `data/alpaca-assets.csv` (active and delisted) plus SPY. Delisted (inactive) names may
+end before the last session or have no bars; they are kept or skipped, never fatal. Every
+other symbol must have a bar on the last closed session. The file is never overwritten.
+
+```bash
+.venv/bin/python scripts/volatile_swing_step7.py fetch \
+  --assets-csv data/alpaca-assets.csv \
+  --snapshot data/backtests/volatile-swing.snapshot.json \
+  --start 2018-01-01 --freeze-date "$FREEZE_DATE"
+```
+
+**(b) In-sample sweep** (offline; reads the local snapshot, never fetches). It runs the ten
+pre-registered configurations (`A_rsi{5,10,15}_sma{3,5}`, `B_frac{0.10,0.20}_{midpoint,top}`)
+over 2018-01-01 to 2023-12-31 only: the data provider is clamped to the in-sample end, so
+no later bar is read even though the snapshot runs to the freeze date. It writes
+`volatile-swing-tuning.json` and `.md` (all ten results, always) and, only if some setup
+has a winner, `volatile-swing-frozen.template.json`. A setup's winner is its best in-sample
+Sharpe among configurations with at least 100 trades; if none qualifies the result is
+`no winner` for that setup, and if neither setup has one no template is written and
+nothing can be frozen (record that in section 5.1).
+
+```bash
+.venv/bin/python scripts/volatile_swing_step7.py sweep \
+  --snapshot data/backtests/volatile-swing.snapshot.json \
+  --assets-csv data/alpaca-assets.csv \
+  --earnings-csv data/earnings.csv \
+  --freeze-date "$FREEZE_DATE" \
+  --report-dir reports/volatile-swing
+```
+
+**(c) Commit the freeze.** Review the template; delete a setup only if you decline to
+freeze it. The file binds, by SHA-256, the snapshot, the asset CSV, the earnings CSV, the
+symbol set and every non-grid strategy setting the sweep ran under, plus both windows.
+Never tune on, or look at, out-of-sample results before this commit.
+
+```bash
+cp reports/volatile-swing/volatile-swing-frozen.template.json config/volatile-swing-frozen.json
+git add config/volatile-swing-frozen.json
+git commit -m "Freeze volatile_swing parameters before the out-of-sample run"
+.venv/bin/python scripts/volatile_swing_step7.py check-freeze \
+  --frozen-params config/volatile-swing-frozen.json
+```
+
+`check-freeze` fails unless the file is tracked and has no staged or unstaged change; the
+`oos` command applies the same rule and refuses otherwise.
+
+**(d) The single out-of-sample run.** Windows, configurations and every input binding come
+from the committed frozen file; the command refuses a snapshot, CSV, symbol set or
+strategy configuration that differs from the frozen one. Each setup is reserved in
+`config/volatile-swing-frozen.oos-ledger.json` (under an exclusive lock, status `pending`)
+before anything is written, then marked `committed` after the report is written. There is
+one out-of-sample run per setup: a committed setup is refused for any second run, even an
+identical one or a different seed or configuration. A `pending` entry (an interrupted run)
+can only be completed by the identical run. Run it once.
+
+```bash
+.venv/bin/python scripts/volatile_swing_step7.py oos \
+  --frozen-params config/volatile-swing-frozen.json \
+  --snapshot data/backtests/volatile-swing.snapshot.json \
+  --assets-csv data/alpaca-assets.csv \
+  --earnings-csv data/earnings.csv \
+  --report-dir reports/volatile-swing-oos
+git add config/volatile-swing-frozen.oos-ledger.json
+git commit -m "Record the volatile_swing out-of-sample run"
+```
+
+The report (`volatile-swing-oos-report.json` and `.md`) holds per-setup metrics, exit
+reasons, the random-entry and SPY baselines, survivorship coverage (delisted names
+included and the thin-coverage caveat) and the plan section 6 gate verdict. The report
+files and the empty `config/volatile-swing-frozen.oos-ledger.lock` are git-ignored; the
+frozen file and the ledger are the committed record. The run does not change
+`activation_stage`, and a single run is not evidence for changing it.
+
+**(e) Fill plan section 5.1.** Operator-only; the plan keeps "Not yet run." until you do.
+Add one row per setup to the table under "5.1 Step 5 results" in
+[`../volatile-swing-plan.md`](../volatile-swing-plan.md), then replace "Not yet run." with the
+date of the run. Read the values from the report and the ledger:
+
+```bash
+jq '.runs' config/volatile-swing-frozen.oos-ledger.json     # run ID, frozen commit, config, verdict
+jq '.setups | map_values({trades, expectancy, sharpe, max_drawdown, random_p95: .random_entry.sharpe.p95})' \
+  reports/volatile-swing-oos/volatile-swing-oos-report.json
+jq '.gate' reports/volatile-swing-oos/volatile-swing-oos-report.json
+```
+
+(Without `jq`, open the Markdown report.) The columns are setup, frozen commit
+(`frozen_parameters_commit`), parameters (`config_id`), OOS run ID, trades, expectancy,
+Sharpe, max drawdown, random-entry p95 Sharpe and the verdict.
+
 ## Snapshot files
 
 Keep snapshots local: they are Alpaca market data and this repository is public.

@@ -1,6 +1,10 @@
 # Volatile-Stock Swing Mean-Reversion Strategy — Build Plan
 
-**Status:** Proposed (2026-11-28). Nothing is implemented yet.
+**Status:** Proposed (2026-11-28). Steps 1–5 are implemented as offline code, tests
+and runbooks and are pending the operator's real-data runs (the inactive-asset
+probe, the Alpaca fetch, the in-sample sweep, the freeze commit and the single
+out-of-sample run); section 5.1 is unfilled. Step 6 (paper wiring) is not started
+and `volatile_swing` stays at `mode: backtest`.
 **Stage:** Research only. The strategy is added at `mode: backtest` and stays
 there until this plan's acceptance gate passes. The global
 `activation_stage` in `config/strategies.yaml` does not change.
@@ -162,6 +166,10 @@ lists the exact sessions and results.
 
 - Probe and document Alpaca inactive-asset coverage: how many delisted US
   common stocks 2018–2026 have daily bars. Record the method and counts here.
+  **Status:** implemented, pending operator run. The probe is operator-run. The
+  method is in
+  [`runbooks/strategy-backtesting.md`](runbooks/strategy-backtesting.md#probe-inactive-asset-coverage-volatile-swing-step-1).
+  Counts: TODO (operator).
 - A point-in-time screen implementing section 4.1, returning the eligible and
   ranked set per session with exclusion reasons.
 - Tests: no future bars used; ranking deterministic; delisted symbols stop
@@ -174,6 +182,8 @@ lists the exact sessions and results.
 - `volatile_swing` config block and `strategy_controls` entry at
   `mode: backtest`. The loader refuses any other mode until Step 6 (test this).
 - Must pass `test_strategies_package_has_no_llm_touching_import`.
+- **Status:** implemented, pending operator run (offline tests pass; the
+  real-data run is Step 5). The loader refuses any mode but `backtest`.
 
 ### Step 3 — Engine options and costs
 
@@ -184,6 +194,8 @@ lists the exact sessions and results.
   fixture runs produce byte-identical results and run IDs.
 - New options enter the configuration hash only when set, so existing run IDs
   do not change.
+- **Status:** implemented, pending operator run (offline tests pass; the
+  byte-identical regression is pinned in `tests/unit/test_backtest_engine_golden.py`).
 
 ### Step 4 — Baselines and report
 
@@ -196,6 +208,8 @@ lists the exact sessions and results.
   buy-and-hold of the volatile universe.
 - Report: per-setup metrics, exit-reason breakdown, survivorship coverage, and
   every grid configuration's in-sample result.
+- **Status:** implemented, pending operator run (offline tests pass; the report
+  has only been produced from fixture data).
 
 ### Step 5 — Tuning, freeze, and single out-of-sample run
 
@@ -204,6 +218,14 @@ lists the exact sessions and results.
 - The operator runs the fetch, the in-sample sweep, commits the freeze, and
   runs out of sample once. Results are recorded in section 5.1.
 - A runbook section with the exact commands.
+- **Status:** implemented, pending operator run. The tooling is
+  `backtesting/volatile_swing_step7.py` (entry `scripts/volatile_swing_step7.py`):
+  `fetch`, `sweep`, `check-freeze` and `oos`, with the winner rule (best in-sample
+  Sharpe among configurations with at least 100 trades, per setup; no winner means
+  no freeze template), the committed-file check and the run-once ledger. The exact
+  commands are in
+  [`runbooks/strategy-backtesting.md`](runbooks/strategy-backtesting.md#volatile_swing-tuning-freeze-and-single-out-of-sample-run-volatile-swing-step-5).
+  The operator runs them; Claude does not.
 
 #### 5.1 Step 5 results
 
