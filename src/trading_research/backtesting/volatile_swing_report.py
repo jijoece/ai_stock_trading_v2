@@ -1,0 +1,450 @@
+"""volatile_swing report builder and backtest-only runner entry (docs/volatile-swing-plan.md Step 4).
+
+`build_report` is a pure function over already-computed pieces and returns a deterministic dict;
+`render_json` / `render_markdown` turn it into the two report files. `run_volatile_swing_report` is the
+runner entry: it reads only a local snapshot (or the offline fixture source), the operator's asset and
+earnings CSVs and the strategy configuration, then runs each setup, the ten grid configurations
+in-sample, and the baselines.
+
+Research only. The loader refuses any `volatile_swing` mode except `backtest`; nothing here calls a
+broker, a model or a scheduler, and the report never changes activation. A credentialed Alpaca fetch
+happens only when the operator asks for `data_source="alpaca"` and the snapshot file is missing
+(`acquire_snapshot`); tests use the fixture source.
+
+Known limitations, stated in the report caveats:
+* Competing entries for the last open slot are taken by the engine in signal-id order. The runner
+  pre-ranks each session's signals with `order_candidates` and keeps at most `max_open_positions`, which
+  bounds but does not fully reproduce rank-ordered slot filling.
+* Random-entry baselines follow the exit conventions documented in `volatile_swing_baselines`.
+"""
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from ..analysis.screener import load_screening_config
+from ..evaluation.market_calendar import is_trading_day, next_trading_session
+from ..strategies.backtest_adapter import run_strategy_backtest
+from ..strategies.config import VolatileSwingConfig, load_volatile_swing_config
+from ..strategies.contracts import StrategySignal
+from ..strategies.earnings_surprise import load_earnings_csv
+from ..strategies.volatile_swing import (
+    STRATEGY_ID,
+    VolatileSwingStrategy,
+    earnings_inputs,
+    order_candidates,
+    volatile_swing_backtest_configuration,
+)
+from .alpaca_history import AlpacaHistoricalDataProvider, warmup_start
+from .configuration import BacktestConfiguration
+from .models import BacktestError, HistoricalBar
+from .screening_profile import profile_hash
+from .signal_replay import replay_signals
+from .strategy_backtest_runner import MEAN_REVERSION_NOTE, _jsonable, acquire_snapshot, build_strategy
+from .volatile_swing_baselines import (
+    GATE_MAX_DRAWDOWN,
+    GATE_MIN_TRADES,
+    GRID_IDS,
+    REPORTED_EXIT_REASONS,
+    SETUPS,
+    GateResult,
+    daily_returns,
+    equal_weight_universe_buy_and_hold,
+    equity_curve,
+    evaluate_gate,
+    grid_configuration,
+    random_entry_baseline,
+    setup_of_grid_id,
+    sharpe_ratio,
+    spy_buy_and_hold,
+    summarize_backtest,
+    survivorship_coverage,
+)
+from .volatile_universe import load_asset_meta, screen_universe
+
+REPORT_VERSION = 1
+DEFAULT_RANDOM_RUNS = 200
+DEFAULT_RANDOM_SEED = 20240101
+
+BASE_CAVEATS = (
+    "Research output only; not financial advice.",
+    "Sharpe is the annualised (sqrt 252) mean over sample standard deviation of consecutive-session equity "
+    "returns with a zero risk-free rate, computed the same way for the strategy, SPY and every random run.",
+    "Costs are the strategy's own: base slippage per side, a multiple of it on STOP and STOP_GAP exits, and "
+    "any per-order fee in the engine configuration. Expectancy is mean realised P/L per closed trade after those costs.",
+    "Competing entries for the last open slot are taken by the engine in signal-id order; the runner "
+    "pre-ranks each session's signals and caps them at max_open_positions, which only approximates "
+    "rank-ordered slot filling.",
+    "Random-entry baselines: setup B entries use a range exit level from their own prior 20-session range "
+    "and fall back to stop/time exits when the close is already at or above it; earnings guards are not applied.",
+    "The context baselines (mean_reversion, equal-weight universe) are reported but do not decide the gate.",
+    "A single run is not evidence for changing activation_stage. The gate is evaluated by the operator.",
+)
+
+
+# ---- report assembly (pure) ---------------------------------------------------------------------
+
+def _gate_dict(result: GateResult) -> dict[str, Any]:
+    return {
+        "setup": result.setup, "passed": result.passed, "verdict": "PASS" if result.passed else "FAIL",
+        "failures": list(result.failures),
+        "checks": [
+            {"name": c.name, "passed": c.passed, "value": c.value, "threshold": c.threshold}
+            for c in result.checks
+        ],
+    }
+
+
+def build_report(
+    *, strategy_config: VolatileSwingConfig, in_sample: tuple[date, date], out_of_sample: tuple[date, date],
+    setups: Mapping[str, Mapping[str, Any]], spy: Mapping[str, Any],
+    context: Mapping[str, Mapping[str, Any]], survivorship: Mapping[str, Any],
+    grid: Mapping[str, Mapping[str, Any]], frozen_config_ids: Sequence[str] = (),
+    data: Mapping[str, Any] | None = None, extra_caveats: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Assemble the deterministic report. Each `setups[setup]` holds `summarize_backtest` fields plus
+    `random_entry` (the `random_entry_baseline` dict); `grid` must hold exactly the ten grid ids."""
+    if set(grid) != set(GRID_IDS):
+        missing, extra = sorted(set(GRID_IDS) - set(grid)), sorted(set(grid) - set(GRID_IDS))
+        raise BacktestError(f"grid results must cover exactly the ten configurations (missing {missing}, extra {extra})")
+    if not setups or any(setup not in SETUPS for setup in setups):
+        raise BacktestError(f"setups must be a non-empty subset of {SETUPS}")
+    gates: dict[str, dict[str, Any]] = {}
+    per_setup: dict[str, dict[str, Any]] = {}
+    for setup in sorted(setups):
+        figures = dict(setups[setup])
+        random_entry = figures.get("random_entry")
+        if random_entry is None:
+            raise BacktestError(f"setup {setup} has no random_entry baseline")
+        exits = {reason: 0 for reason in REPORTED_EXIT_REASONS}
+        exits.update(figures.get("exit_reasons", {}))
+        figures["exit_reasons"] = dict(sorted(exits.items()))
+        per_setup[setup] = figures
+        gates[setup] = _gate_dict(evaluate_gate(
+            setup=setup, trades=figures["trades"], expectancy=figures["expectancy"], sharpe=figures["sharpe"],
+            max_drawdown=figures["max_drawdown"], spy_sharpe=spy.get("sharpe"),
+            random_p95_sharpe=random_entry["sharpe"]["p95"],
+        ))
+    grid_rows = []
+    for config_id in GRID_IDS:
+        row = dict(grid[config_id])
+        row["config_id"] = config_id
+        row["setup"] = setup_of_grid_id(config_id)
+        row["meets_min_trades"] = row.get("trades", 0) >= GATE_MIN_TRADES
+        grid_rows.append(row)
+    caveats = list(BASE_CAVEATS) + [survivorship["caveat"]] + list(extra_caveats)
+    return {
+        "report_version": REPORT_VERSION,
+        "strategy_id": STRATEGY_ID,
+        "stage": "research",
+        "windows": {
+            "in_sample": [in_sample[0], in_sample[1]], "out_of_sample": [out_of_sample[0], out_of_sample[1]],
+        },
+        "strategy_config": {
+            "configuration_hash": strategy_config.configuration_hash, "frozen_config_ids": sorted(frozen_config_ids),
+            "slippage_bps": strategy_config.slippage_bps,
+            "stop_slippage_multiplier": strategy_config.stop_slippage_multiplier,
+            "max_open_positions": strategy_config.max_open_positions,
+            "maximum_holding_days": strategy_config.maximum_holding_days,
+        },
+        "data": dict(data or {}),
+        "gate_thresholds": {
+            "min_trades": GATE_MIN_TRADES, "max_drawdown": GATE_MAX_DRAWDOWN,
+            "note": "Evaluated by the operator on the single out-of-sample run; see docs/volatile-swing-plan.md section 6.",
+        },
+        "setups": per_setup,
+        "gate": gates,
+        "baselines": {"spy_buy_and_hold": dict(spy), "context": {k: dict(v) for k, v in sorted(context.items())}},
+        "survivorship": dict(survivorship),
+        "grid_in_sample": grid_rows,
+        "caveats": caveats,
+    }
+
+
+def render_json(report: Mapping[str, Any]) -> str:
+    return json.dumps(_jsonable(report), indent=2, sort_keys=True) + "\n"
+
+
+def _cell(value: Any) -> str:
+    value = _jsonable(value)
+    return "n/a" if value is None else str(value)
+
+
+def render_markdown(report: Mapping[str, Any]) -> str:
+    r = _jsonable(report)
+    out: list[str] = ["# volatile_swing backtest report", "", "Research output only; not financial advice.", ""]
+    windows = r["windows"]
+    out += [
+        f"- Strategy: `{r['strategy_id']}` ({r['stage']} stage), configuration `{r['strategy_config']['configuration_hash'] or 'n/a'}`",
+        f"- In-sample: {windows['in_sample'][0]} to {windows['in_sample'][1]}",
+        f"- Out-of-sample: {windows['out_of_sample'][0]} to {windows['out_of_sample'][1]}",
+        f"- Frozen configurations: {', '.join(r['strategy_config']['frozen_config_ids']) or 'none (base configuration)'}",
+        "", "## Acceptance gate (out of sample)", "",
+        "| Setup | Verdict | Failed checks |", "|---|---|---|",
+    ]
+    for setup, gate in r["gate"].items():
+        out.append(f"| {setup} | {gate['verdict']} | {', '.join(gate['failures']) or 'none'} |")
+    out += ["", "## Per-setup metrics (out of sample)", "",
+            "| Setup | Run ID | Trades | Expectancy | Sharpe | Max DD | Total return | Win rate | Random p50 Sharpe | Random p95 Sharpe |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for setup, s in r["setups"].items():
+        rnd = s["random_entry"]
+        out.append(
+            f"| {setup} | {_cell(s['backtest_run_id'])} | {s['trades']} | {_cell(s['expectancy'])} | {_cell(s['sharpe'])} "
+            f"| {_cell(s['max_drawdown'])} | {_cell(s['total_return'])} | {_cell(s['win_rate'])} "
+            f"| {_cell(rnd['sharpe']['p50'])} | {_cell(rnd['sharpe']['p95'])} |"
+        )
+    out += ["", "## Exit reasons", "", "| Setup | " + " | ".join(REPORTED_EXIT_REASONS) + " |",
+            "|---|" + "---|" * len(REPORTED_EXIT_REASONS)]
+    for setup, s in r["setups"].items():
+        out.append(f"| {setup} | " + " | ".join(str(s["exit_reasons"].get(k, 0)) for k in REPORTED_EXIT_REASONS) + " |")
+    out += ["", "## Random-entry baseline", "",
+            "| Setup | Runs | Seed | Runs with trades | Sharpe p50 | Sharpe p95 | Expectancy p50 | Expectancy p95 |",
+            "|---|---|---|---|---|---|---|---|"]
+    for setup, s in r["setups"].items():
+        rnd = s["random_entry"]
+        out.append(
+            f"| {setup} | {rnd['runs']} | {rnd['seed']} | {rnd['runs_with_trades']} | {_cell(rnd['sharpe']['p50'])} "
+            f"| {_cell(rnd['sharpe']['p95'])} | {_cell(rnd['expectancy']['p50'])} | {_cell(rnd['expectancy']['p95'])} |"
+        )
+    spy = r["baselines"]["spy_buy_and_hold"]
+    out += ["", "## Baselines", "",
+            f"- SPY buy-and-hold: total return {_cell(spy.get('total_return'))}, Sharpe {_cell(spy.get('sharpe'))}, "
+            f"max drawdown {_cell(spy.get('max_drawdown'))}"]
+    for name, ctx in r["baselines"]["context"].items():
+        out.append(
+            f"- {name} (context only): total return {_cell(ctx.get('total_return'))}, Sharpe {_cell(ctx.get('sharpe'))}, "
+            f"max drawdown {_cell(ctx.get('max_drawdown'))}, trades {_cell(ctx.get('trades'))}"
+            + (f" — {ctx['note']}" if ctx.get("note") else "")
+        )
+    sv = r["survivorship"]
+    out += ["", "## Survivorship coverage", "",
+            f"- Delisted names included: {sv['delisted_names_included']} of {sv['inactive_common_stock_candidates']} "
+            f"inactive common-stock candidates in the export (coverage {_cell(sv['coverage_fraction'])})",
+            f"- Delisted names ever in the volatile universe: {_cell(sv['delisted_names_ever_in_universe'])}",
+            f"- Coverage thin: {'yes' if sv['thin'] else 'no'}", f"- {sv['caveat']}"]
+    out += ["", "## Tuning grid (in sample, all ten configurations)", "",
+            "| Configuration | Trades | Expectancy | Sharpe | Max DD | Total return | Run ID | >= 100 trades |",
+            "|---|---|---|---|---|---|---|---|"]
+    for row in r["grid_in_sample"]:
+        out.append(
+            f"| {row['config_id']} | {row['trades']} | {_cell(row['expectancy'])} | {_cell(row['sharpe'])} "
+            f"| {_cell(row['max_drawdown'])} | {_cell(row['total_return'])} | {_cell(row['backtest_run_id'])} "
+            f"| {'yes' if row['meets_min_trades'] else 'no'} |"
+        )
+    out += ["", "## Caveats", ""] + [f"- {text}" for text in r["caveats"]]
+    return "\n".join(out) + "\n"
+
+
+# ---- runner entry (backtest only) ---------------------------------------------------------------
+
+def _trading_sessions(start: date, end: date) -> tuple[date, ...]:
+    days, day = [], start
+    while day <= end:
+        if is_trading_day(day):
+            days.append(day)
+        day += timedelta(days=1)
+    return tuple(days)
+
+
+def _rank_and_cap(signals: Sequence[StrategySignal], cap: int) -> tuple[StrategySignal, ...]:
+    """Per signal session keep the `cap` best-ranked signals (setup A by lowest RSI(2), B by range bottom)."""
+    groups: dict[date, list[StrategySignal]] = {}
+    for signal in signals:
+        if signal.data_as_of is not None:
+            groups.setdefault(signal.data_as_of.date(), []).append(signal)
+    kept: list[StrategySignal] = []
+    for day in sorted(groups):
+        kept.extend(order_candidates(groups[day], cap))
+    return tuple(kept)
+
+
+def _in_window(signals: Sequence[StrategySignal], start: date, end: date) -> tuple[StrategySignal, ...]:
+    return tuple(
+        s for s in signals
+        if s.data_as_of is not None and start <= next_trading_session(s.data_as_of.date()) <= end
+    )
+
+
+def run_configuration(
+    config: VolatileSwingConfig, label: str, start: date, end: date, *, universe: Mapping[date, Any],
+    earnings: Mapping[str, tuple[date, ...]], covered: Collection[str], provider, bars: Mapping[str, Any],
+    benchmark: str, screening_config, snapshot_hash: str, initial_cash: Decimal, conn=None,
+):
+    """Replay and backtest one configuration over [start, end]; returns (result, kept signals, engine config).
+
+    Shared by the report runner and the Step 5 in-sample sweep. Only bars the `provider` returns for the
+    window are used, so a provider clamped to the in-sample end keeps out-of-sample bars out entirely."""
+    scan_symbols = tuple(sorted({
+        symbol for day, session in universe.items() if start <= day <= end for symbol in session.eligible
+    }))
+    strategy = VolatileSwingStrategy(config, universe=universe, earnings=earnings, earnings_covered=covered)
+    signals: tuple[StrategySignal, ...] = ()
+    if scan_symbols:
+        replay = replay_signals(
+            strategy=strategy, provider=provider, symbols=scan_symbols, start=start, end=end,
+            history_start=warmup_start(start), screening_config=screening_config, benchmark_symbol=benchmark,
+        )
+        signals = _rank_and_cap(_in_window(replay.signals, start, end), config.max_open_positions)
+    traded = tuple(sorted({benchmark, *(s for s in scan_symbols if s in bars)}))
+    engine_config = volatile_swing_backtest_configuration(
+        config, start_date=start, end_date=end, symbols=traded, initial_cash=initial_cash,
+        benchmark_symbol=benchmark,
+    )
+    result = run_strategy_backtest(
+        strategy_id=STRATEGY_ID, signals=signals, configuration=engine_config, data_provider=provider,
+        conn=conn, history_start=warmup_start(start),
+        run_context={"snapshot_hash": snapshot_hash, "configuration": label,
+                     "profile_hash": profile_hash(screening_config)},
+    )
+    return result, signals, engine_config
+
+
+def run_volatile_swing_report(
+    *, strategy_config_path: Path | str | None, symbols: Sequence[str],
+    in_sample: tuple[date, date], out_of_sample: tuple[date, date], initial_cash: Decimal,
+    data_source: str, snapshot_path: Path | str | None, asset_meta_path: Path | str,
+    earnings_csv_path: Path | str, frozen_config_ids: Sequence[str] = (), benchmark: str = "SPY",
+    random_runs: int = DEFAULT_RANDOM_RUNS, random_seed: int = DEFAULT_RANDOM_SEED,
+    universe_options: Mapping[str, Any] | None = None, screening_config_path: Path | str | None = None,
+    env: Mapping[str, str] | None = None, now: datetime | None = None, conn=None,
+) -> dict[str, Any]:
+    """Run every setup out of sample, the ten grid configurations in sample, and the baselines.
+
+    Returns the `build_report` dict. Backtest-only: `load_volatile_swing_config` refuses any
+    `strategy_controls.volatile_swing.mode` other than `backtest`. `frozen_config_ids` (at most one per
+    setup) applies those grid points to the OOS run; empty uses the configuration file as written, each
+    setup judged on its own."""
+    base = load_volatile_swing_config(strategy_config_path)
+    if not base.enabled:
+        raise BacktestError("strategy 'volatile_swing' is disabled in the strategy configuration")
+    in_start, in_end = in_sample
+    oos_start, oos_end = out_of_sample
+    if not (in_start < in_end < oos_start < oos_end):
+        raise BacktestError("windows must satisfy in-sample start < in-sample end < out-of-sample start < end")
+    frozen: dict[str, VolatileSwingConfig] = {}
+    for config_id in frozen_config_ids:
+        setup = setup_of_grid_id(config_id)
+        if setup in frozen:
+            raise BacktestError(f"more than one frozen configuration for setup {setup}")
+        frozen[setup] = grid_configuration(base, config_id)
+    if not frozen:
+        frozen = {setup: replace(base, enabled_setups=(setup,)) for setup in base.enabled_setups}
+
+    names = tuple(sorted({s.strip().upper() for s in symbols if s.strip()}))
+    benchmark = benchmark.strip().upper()
+    if not names or not benchmark:
+        raise BacktestError("at least one symbol and a benchmark are required")
+    asset_meta = load_asset_meta(asset_meta_path)
+    # Delisted names (inactive in the export) are kept for survivorship: they may end before the last session.
+    delisted = tuple(symbol for symbol in names if asset_meta.get(symbol) and asset_meta[symbol].status == "inactive")
+    snapshot = acquire_snapshot(
+        data_source=data_source, snapshot_path=snapshot_path, symbols=tuple(sorted({*names, benchmark})),
+        start=in_start, end=oos_end, adjustment="split", env=env, now=now or datetime.now(timezone.utc),
+        delisted=delisted,
+    )
+    provider = AlpacaHistoricalDataProvider(snapshot)
+    end_of_data = datetime.combine(oos_end, time(23, 59, 59), tzinfo=timezone.utc)
+    bars: dict[str, tuple[HistoricalBar, ...]] = {}
+    for symbol in sorted({*names, benchmark}):
+        found = provider.bars(symbol=symbol, start=snapshot.fetch_start, end=oos_end, as_of=end_of_data)
+        if found:
+            bars[symbol] = found
+    if benchmark not in bars:
+        raise BacktestError(f"no bars for benchmark {benchmark}")
+
+    earnings, covered = earnings_inputs(load_earnings_csv(earnings_csv_path))
+    stock_bars = {s: b for s, b in bars.items() if s != benchmark}
+    universe = screen_universe(
+        _trading_sessions(in_start, oos_end), stock_bars, asset_meta, **dict(universe_options or {}),
+    )
+    screening_config = load_screening_config(screening_config_path)
+
+    def universe_symbols(start: date, end: date) -> tuple[str, ...]:
+        return tuple(sorted({
+            symbol for day, result in universe.items() if start <= day <= end for symbol in result.eligible
+        }))
+
+    def run_setup(config: VolatileSwingConfig, label: str, start: date, end: date):
+        """Replay and backtest one configuration over a window; returns (result, kept signals, engine config)."""
+        return run_configuration(
+            config, label, start, end, universe=universe, earnings=earnings, covered=covered, provider=provider,
+            bars=bars, benchmark=benchmark, screening_config=screening_config, snapshot_hash=snapshot.content_hash,
+            initial_cash=initial_cash, conn=conn,
+        )
+
+    spy = spy_buy_and_hold(provider, oos_start, oos_end, symbol=benchmark)
+    setup_figures: dict[str, dict[str, Any]] = {}
+    for setup in sorted(frozen):
+        label = next((cid for cid in frozen_config_ids if setup_of_grid_id(cid) == setup), f"base_{setup}")
+        result, signals, engine_config = run_setup(frozen[setup], label, oos_start, oos_end)
+        figures = summarize_backtest(result.backtest_result, result.metrics)
+        figures["configuration"] = label
+        counts = Counter(s.data_as_of.date() for s in signals if s.data_as_of is not None)
+        figures["random_entry"] = random_entry_baseline(
+            universe, {s: bars[s] for s in engine_config.symbols if s in bars}, counts, runs=random_runs,
+            seed=random_seed, config=engine_config, strategy_config=frozen[setup], setup=setup,
+            history_start=warmup_start(oos_start),
+        )
+        setup_figures[setup] = figures
+
+    grid: dict[str, dict[str, Any]] = {}
+    for config_id in GRID_IDS:
+        result, _, _ = run_setup(grid_configuration(base, config_id), config_id, in_start, in_end)
+        row = summarize_backtest(result.backtest_result, result.metrics)
+        row.pop("exit_reasons", None)
+        grid[config_id] = row
+
+    context: dict[str, dict[str, Any]] = {
+        "equal_weight_universe": equal_weight_universe_buy_and_hold(universe, stock_bars, oos_start, oos_end),
+        "mean_reversion": _mean_reversion_context(
+            strategy_config_path, base, universe_symbols(oos_start, oos_end), provider, bars, benchmark,
+            screening_config, oos_start, oos_end, initial_cash,
+        ),
+    }
+    survivorship = survivorship_coverage(asset_meta, stock_bars, in_start, oos_end, universe=universe)
+    return build_report(
+        strategy_config=base, in_sample=in_sample, out_of_sample=out_of_sample, setups=setup_figures, spy=spy,
+        context=context, survivorship=survivorship, grid=grid, frozen_config_ids=frozen_config_ids,
+        data={"provider": snapshot.provider, "snapshot_hash": snapshot.content_hash,
+              "price_adjustment": snapshot.adjustment, "symbols": len(names)},
+    )
+
+
+def _mean_reversion_context(
+    config_path: Path | str | None, base: VolatileSwingConfig, symbols: tuple[str, ...], provider, bars,
+    benchmark: str, screening_config, start: date, end: date, initial_cash: Decimal,
+) -> dict[str, Any]:
+    """`mean_reversion` over the same dates on the volatile universe's names (context only)."""
+    try:
+        strategy = build_strategy("mean_reversion", config_path)
+    except BacktestError as exc:
+        return {"status": "unavailable", "reason": str(exc), "trades": 0}
+    scan = tuple(s for s in symbols if s in bars)
+    signals: tuple[StrategySignal, ...] = ()
+    if scan:
+        signals = replay_signals(
+            strategy=strategy, provider=provider, symbols=scan, start=start, end=end,
+            history_start=warmup_start(start), screening_config=screening_config, benchmark_symbol=benchmark,
+        ).signals
+    engine_config = BacktestConfiguration(
+        start_date=start, end_date=end, symbols=tuple(sorted({benchmark, *scan})), initial_cash=initial_cash,
+        slippage_bps=base.slippage_bps, benchmark_symbol=benchmark,
+    )
+    result = run_strategy_backtest(
+        strategy_id="mean_reversion", signals=signals, configuration=engine_config, data_provider=provider,
+        history_start=warmup_start(start),
+    )
+    summary = summarize_backtest(result.backtest_result, result.metrics)
+    return {
+        "status": "ok", "trades": summary["trades"], "total_return": summary["total_return"],
+        "sharpe": sharpe_ratio(daily_returns(equity_curve(result.backtest_result))),
+        "max_drawdown": summary["max_drawdown"], "backtest_run_id": summary["backtest_run_id"],
+        "note": MEAN_REVERSION_NOTE,
+    }
