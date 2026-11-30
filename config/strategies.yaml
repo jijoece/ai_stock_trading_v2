@@ -46,6 +46,11 @@ strategy_controls:
   # (paper, shadow, live) until a separate paper plan exists; it never reaches the paper bridge.
   earnings_gap_intraday:
     mode: backtest
+  # Research-only (docs/volatile-swing-plan.md). Same rule: the loader refuses any mode but `backtest`
+  # (paper, shadow, live) until Step 6 of that plan is separately approved; it never reaches the paper
+  # bridge or the selector.
+  volatile_swing:
+    mode: backtest
 
 momentum_breakout:
   enabled: true
@@ -152,4 +157,27 @@ earnings_gap_intraday:
   trend_filter_enabled: false
   trend_benchmark: SPY
   trend_sma_sessions: 50
+
+# Volatile-stock swing mean-reversion research strategy (docs/volatile-swing-plan.md, Step 2). BACKTEST
+# ONLY: no paper path, not in the shortlist or candidate/shadow loops, and the global activation_stage
+# above does not change. The first five keys are the tuning grid (plan 4.4) and the committed values
+# are placeholders for the grid, not a chosen winner: the operator's frozen file (Step 5) decides.
+# *_fraction are fractions; slippage_bps is basis points per side; stop-triggered exits pay
+# stop_slippage_multiplier x slippage_bps. `enabled_setups` (A, B) lets one grid configuration run a
+# single setup. Changing any value changes the run identity.
+volatile_swing:
+  enabled: true
+  setup_a_rsi2_entry: 10
+  setup_a_exit_sma_days: 5
+  setup_b_range_entry_fraction: 0.20
+  setup_b_range_exit: midpoint
+  atr_period: 14
+  atr_stop_multiple: 3
+  maximum_holding_days: 5
+  max_open_positions: 6
+  risk_fraction: 0.0075
+  max_symbol_equity_fraction: 0.10
+  slippage_bps: 10  # per side
+  stop_slippage_multiplier: 2
+  enabled_setups: [A, B]
 
