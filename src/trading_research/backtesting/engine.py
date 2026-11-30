@@ -19,7 +19,7 @@ from .configuration import BacktestConfiguration
 from .data_provider import HistoricalDataProvider
 from .models import (
     BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
-    EntrySignal, HistoricalBar,
+    EntrySignal, HistoricalBar, SignalExitRule,
 )
 from .reports import build_report
 
@@ -37,35 +37,68 @@ class _Position:
     entry_session_index: int
     entry_atr: Decimal
     stop: Decimal
-    target: Decimal
+    target: Decimal | None  # None when the configuration sets `use_target=False`
     highest: Decimal
     maximum_holding_sessions: int
     partial_stage: int = 0
+    signal_exit: SignalExitRule | None = None
+    # Set after a close on which `signal_exit` held; the sale happens at the next session's open.
+    signal_exit_pending: bool = False
+
+
+def _signal_row(signal: EntrySignal) -> dict:
+    row = {
+        "signal_id": signal.signal_id, "symbol": signal.symbol,
+        "generated_after_session": signal.generated_after_session.isoformat(),
+        "limit_price": str(signal.limit_price), "quantity_hint": str(signal.quantity_hint),
+        "initial_stop_reference": str(signal.initial_stop_reference) if signal.initial_stop_reference is not None else None,
+        "target_reference": str(signal.target_reference) if signal.target_reference is not None else None,
+        "maximum_holding_sessions": signal.maximum_holding_sessions,
+    }
+    # Only a signal that carries a signal exit gains this key, so legacy signal sets hash exactly as before.
+    if signal.signal_exit is not None:
+        row["signal_exit"] = {
+            "kind": signal.signal_exit.kind, "sma_days": signal.signal_exit.sma_days,
+            "level": str(signal.signal_exit.level) if signal.signal_exit.level is not None else None,
+        }
+    return row
 
 
 def _signal_set_hash(signals: tuple[EntrySignal, ...]) -> str:
     """Milestone 24 Part C1: distinct signal sets must produce distinct
     backtest run IDs, so the run identity cannot collapse two different
     inputs onto one persisted row."""
-    rows = sorted(
-        (
-            {
-                "signal_id": signal.signal_id, "symbol": signal.symbol,
-                "generated_after_session": signal.generated_after_session.isoformat(),
-                "limit_price": str(signal.limit_price), "quantity_hint": str(signal.quantity_hint),
-                "initial_stop_reference": str(signal.initial_stop_reference) if signal.initial_stop_reference is not None else None,
-                "target_reference": str(signal.target_reference) if signal.target_reference is not None else None,
-                "maximum_holding_sessions": signal.maximum_holding_sessions,
-            }
-            for signal in signals
-        ),
-        key=lambda row: row["signal_id"],
-    )
+    rows = sorted((_signal_row(signal) for signal in signals), key=lambda row: row["signal_id"])
     return hash_config({"signals": rows})
 
 
+def _non_default_engine_options(config: BacktestConfiguration) -> dict:
+    """Opt-in engine options that differ from their defaults. Empty for every legacy configuration."""
+    options: dict = {}
+    if not config.trailing_stop:
+        options["trailing_stop"] = False
+    if not config.use_target:
+        options["use_target"] = False
+    if config.max_open_positions is not None:
+        options["max_open_positions"] = config.max_open_positions
+    if config.max_symbol_equity_fraction is not None:
+        options["max_symbol_equity_fraction"] = config.max_symbol_equity_fraction
+    if config.stop_slippage_multiplier != Decimal("1"):
+        options["stop_slippage_multiplier"] = config.stop_slippage_multiplier
+    return options
+
+
 def _configuration_hash(config: BacktestConfiguration) -> str:
-    return hash_config({
+    payload = _configuration_payload(config)
+    options = _non_default_engine_options(config)
+    # Added only when something is non-default, so existing run IDs and configuration hashes are unchanged.
+    if options:
+        payload["engine_options"] = options
+    return hash_config(payload)
+
+
+def _configuration_payload(config: BacktestConfiguration) -> dict:
+    return {
         "start_date": config.start_date.isoformat(), "end_date": config.end_date.isoformat(),
         "symbols": config.symbols, "initial_cash": config.initial_cash,
         "atr_period": config.atr_period, "initial_stop_multiple": config.initial_stop_multiple,
@@ -89,7 +122,10 @@ def _configuration_hash(config: BacktestConfiguration) -> str:
         },
         "benchmark_symbol": config.benchmark_symbol,
         "code_version": BACKTEST_CODE_VERSION,
-    })
+    }
+
+
+STOP_EXIT_REASONS = ("STOP_GAP", "HARD_OR_TRAILING_STOP")
 
 
 def _fill_id(order_id: str, side: str, market_date, quantity: Decimal) -> str:
@@ -104,7 +140,12 @@ def _sell(
 ) -> tuple[Decimal, Decimal]:
     if quantity <= 0 or quantity > position.quantity:
         raise BacktestError("invalid deterministic SELL quantity")
-    slipped = price * (Decimal("1") - config.slippage_bps / Decimal("10000"))
+    slippage_bps = config.slippage_bps
+    # Stop-triggered exits can be modelled as costlier than a routine sale. At the default multiplier of 1
+    # this branch is skipped, so the arithmetic is exactly the legacy computation.
+    if reason in STOP_EXIT_REASONS and config.stop_slippage_multiplier != Decimal("1"):
+        slippage_bps = slippage_bps * config.stop_slippage_multiplier
+    slipped = price * (Decimal("1") - slippage_bps / Decimal("10000"))
     proceeds = quantity * slipped - config.fee_per_order
     cash += proceeds
     realized_pnl += (slipped - position.entry_price) * quantity - config.fee_per_order
@@ -201,6 +242,26 @@ def run_backtest(
     unresolved: list[str] = []
     previous_closes: dict[str, Decimal] = {}
 
+    # Per-symbol bar lists and session -> index maps, used only by signal exits (SMA over the closes up to
+    # and including the evaluated session). Nothing after that session is ever read.
+    bar_positions = {
+        symbol: {bar.session_date: index for index, bar in enumerate(bars)} for symbol, bars in bars_by_symbol.items()
+    }
+
+    def signal_exit_holds(rule: SignalExitRule, symbol: str, session: date) -> bool:
+        index = bar_positions[symbol].get(session)
+        if index is None:
+            return False
+        close = bars_by_symbol[symbol][index].close
+        if rule.kind == "close_at_or_above_level":
+            assert rule.level is not None
+            return close >= rule.level
+        assert rule.sma_days is not None
+        if index + 1 < rule.sma_days:
+            return False
+        window = bars_by_symbol[symbol][index + 1 - rule.sma_days:index + 1]
+        return close > sum((item.close for item in window), Decimal("0")) / Decimal(rule.sma_days)
+
     def mark_equity(date_value, price_kind: str = "close") -> tuple[Decimal, Decimal]:
         market_value = Decimal("0")
         unrealized = Decimal("0")
@@ -231,6 +292,9 @@ def run_backtest(
                 reason, exit_price = "STOP_GAP", bar.open
             elif bar.low <= position.stop:
                 reason, exit_price = "HARD_OR_TRAILING_STOP", position.stop
+            elif position.signal_exit_pending:
+                # Plan 4.7 order: stop gap, stop, then a signal exit set on the prior close, then the time exit.
+                reason, exit_price = "SIGNAL_EXIT", bar.open
             elif held_sessions >= position.maximum_holding_sessions:
                 reason, exit_price = "MAXIMUM_HOLDING_PERIOD", bar.open
 
@@ -243,6 +307,10 @@ def run_backtest(
                 )
                 del positions[symbol]
                 continue
+
+            # The position survives this bar: judge its close-based exit now; it executes at the next open.
+            if position.signal_exit is not None and signal_exit_holds(position.signal_exit, symbol, current_date):
+                position.signal_exit_pending = True
 
             risk_per_share = position.entry_price - (
                 position.entry_price - position.entry_atr * config.initial_stop_multiple
@@ -278,7 +346,7 @@ def run_backtest(
 
             if symbol not in positions:
                 continue
-            if bar.high >= position.target:
+            if position.target is not None and bar.high >= position.target:
                 cash, realized = _sell(
                     position=position, quantity=position.quantity, price=position.target,
                     reason="FINAL_TARGET", market_date=current_date, cash=cash,
@@ -287,6 +355,8 @@ def run_backtest(
                 del positions[symbol]
                 continue
 
+            if not config.trailing_stop:
+                continue  # opt-in: the initial stop is never ratcheted
             position.highest = max(position.highest, bar.high)
             history = [item for item in bars_by_symbol[symbol] if item.session_date <= current_date]
             atr = average_true_range(tuple(
@@ -305,6 +375,11 @@ def run_backtest(
         for signal in eligible_signals.get(current_date, []):
             if signal.symbol in positions:
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})
+                continue
+            if config.max_open_positions is not None and len(positions) >= config.max_open_positions:
+                rejected.append({
+                    "signal_id": signal.signal_id, "reason": "MAX_OPEN_POSITIONS", "market_date": current_date,
+                })
                 continue
             if daily_fraction <= -config.max_daily_loss_fraction:
                 rejected.append({
@@ -359,14 +434,23 @@ def run_backtest(
                     rejected.append({"signal_id": signal.signal_id, "reason": "INVALID_STRATEGY_STOP"})
                     continue
                 stop = signal.initial_stop_reference
-            if signal.target_reference is not None:
+            if not config.use_target:
+                target_level = None  # opt-in: no target is set, whatever the signal or ATR default would say
+            elif signal.target_reference is not None:
                 if signal.target_reference <= fill_price:
                     rejected.append({"signal_id": signal.signal_id, "reason": "INVALID_STRATEGY_TARGET"})
                     continue
-                target = signal.target_reference
+                target_level = signal.target_reference
+            else:
+                target_level = target
             risk_qty = (pre_entry_equity * config.risk_fraction / (fill_price - stop)).to_integral_value(rounding=ROUND_FLOOR)
             cash_qty = ((cash - config.fee_per_order) / fill_price).to_integral_value(rounding=ROUND_FLOOR)
             quantity = min(signal.quantity_hint, risk_qty, cash_qty)
+            if config.max_symbol_equity_fraction is not None:
+                notional_qty = (
+                    pre_entry_equity * config.max_symbol_equity_fraction / fill_price
+                ).to_integral_value(rounding=ROUND_FLOOR)
+                quantity = min(quantity, notional_qty)
             if quantity <= 0:
                 rejected.append({"signal_id": signal.signal_id, "reason": "ZERO_SHARES_AT_RISK_CAP"})
                 continue
@@ -384,9 +468,13 @@ def run_backtest(
                 position_id=fill_id, symbol=signal.symbol, quantity=quantity, original_quantity=quantity,
                 entry_price=fill_price, entry_date=current_date,
                 entry_session_index=session_index[current_date], entry_atr=atr,
-                stop=stop, target=target, highest=fill_price,
+                stop=stop, target=target_level, highest=fill_price,
                 maximum_holding_sessions=signal.maximum_holding_sessions or config.maximum_holding_market_days,
+                signal_exit=signal.signal_exit,
             )
+            # The entry session's close is the first close the new position is held through.
+            if signal.signal_exit is not None and signal_exit_holds(signal.signal_exit, signal.symbol, current_date):
+                positions[signal.symbol].signal_exit_pending = True
 
         equity, unrealized = mark_equity(current_date)
         peak_equity = max(peak_equity, equity)

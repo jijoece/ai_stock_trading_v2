@@ -92,6 +92,34 @@ class IntradayBar:
             raise BacktestError("only a post-market bar can be a closing print")
 
 
+SIGNAL_EXIT_KINDS = ("close_above_sma", "close_at_or_above_level")
+
+
+@dataclass(frozen=True)
+class SignalExitRule:
+    """A close-based exit condition, evaluated after each session's close while the position is open.
+
+    When it is true the engine sells at the NEXT session's open with reason `SIGNAL_EXIT` (the stop and
+    time exits keep their own precedence). `close_above_sma` is true when the close is strictly above the
+    simple average of the last `sma_days` closes (including that close); `close_at_or_above_level` is true
+    when the close is at or above `level`. Both use only bars up to and including the evaluated session.
+    """
+
+    kind: Literal["close_above_sma", "close_at_or_above_level"]
+    sma_days: int | None = None
+    level: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind == "close_above_sma":
+            if self.sma_days is None or self.sma_days <= 0 or self.level is not None:
+                raise BacktestError("close_above_sma signal exit needs a positive sma_days and no level")
+        elif self.kind == "close_at_or_above_level":
+            if self.level is None or self.level <= 0 or self.sma_days is not None:
+                raise BacktestError("close_at_or_above_level signal exit needs a positive level and no sma_days")
+        else:
+            raise BacktestError(f"unknown signal exit kind {self.kind!r}; expected one of {SIGNAL_EXIT_KINDS}")
+
+
 @dataclass(frozen=True)
 class EntrySignal:
     signal_id: str
@@ -103,6 +131,8 @@ class EntrySignal:
     target_reference: Decimal | None = None
     maximum_holding_sessions: int | None = None
     strategy_signal_id: str | None = None
+    # Opt-in close-based exit (volatile_swing). None => legacy behaviour, and the signal-set hash is unchanged.
+    signal_exit: SignalExitRule | None = None
 
     def __post_init__(self) -> None:
         if self.limit_price <= 0 or self.quantity_hint <= 0:

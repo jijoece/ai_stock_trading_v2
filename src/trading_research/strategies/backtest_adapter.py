@@ -17,7 +17,7 @@ from decimal import Decimal
 from ..backtesting.configuration import BacktestConfiguration
 from ..backtesting.data_provider import HistoricalDataProvider
 from ..backtesting.engine import run_backtest
-from ..backtesting.models import BacktestError, BacktestResult, EntrySignal
+from ..backtesting.models import BacktestError, BacktestResult, EntrySignal, SignalExitRule
 from .contracts import StrategySignal, StrategyStatus, derive_strategy_signal_content_id
 from .strategy_metrics import StrategyBacktestMetrics, compute_strategy_metrics
 
@@ -25,6 +25,36 @@ from .strategy_metrics import StrategyBacktestMetrics, compute_strategy_metrics
 # (`min(signal.quantity_hint, risk_qty, cash_qty)`); this ceiling only
 # exists so a strategy backtest is never itself the binding constraint.
 DEFAULT_QUANTITY_HINT = Decimal("1000000")
+
+
+SIGNAL_EXIT_PREFIX = "signal_exit:"
+_SMA_EXIT_PREFIX = "close_above_sma_"
+_RANGE_EXIT_CODES = ("range_midpoint", "range_top")
+
+
+def signal_exit_rule_from_signal(signal: StrategySignal) -> SignalExitRule | None:
+    """Translate a strategy's `signal_exit:*` reason code into an engine `SignalExitRule`.
+
+    Strategies without such a code (every strategy except `volatile_swing`) get None, so their
+    `EntrySignal` is unchanged. A malformed or ambiguous code fails closed rather than being ignored,
+    because silently dropping it would turn a close-based exit into a plain time exit."""
+    codes = [code for code in signal.reason_codes if code.startswith(SIGNAL_EXIT_PREFIX)]
+    if not codes:
+        return None
+    if len(codes) > 1:
+        raise BacktestError(f"signal carries more than one signal exit code: {codes}")
+    name = codes[0][len(SIGNAL_EXIT_PREFIX):]
+    if name.startswith(_SMA_EXIT_PREFIX):
+        digits = name[len(_SMA_EXIT_PREFIX):]
+        if not digits.isdecimal() or int(digits) <= 0:
+            raise BacktestError(f"invalid signal exit code {codes[0]!r}")
+        return SignalExitRule(kind="close_above_sma", sma_days=int(digits))
+    if name in _RANGE_EXIT_CODES:
+        level = signal.factor_values.get("exit_level")
+        if level is None or level <= 0:
+            raise BacktestError(f"signal exit code {codes[0]!r} needs a positive exit_level factor")
+        return SignalExitRule(kind="close_at_or_above_level", level=Decimal(repr(float(level))))
+    raise BacktestError(f"unknown signal exit code {codes[0]!r}")
 
 
 def strategy_signal_to_entry_signal(
@@ -51,6 +81,7 @@ def strategy_signal_to_entry_signal(
         target_reference=signal.target_reference,
         maximum_holding_sessions=signal.expected_holding_period,
         strategy_signal_id=signal_id,
+        signal_exit=signal_exit_rule_from_signal(signal),
     )
 
 
