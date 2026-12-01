@@ -105,12 +105,11 @@
   },
   "runner": {
     "mean_reversion": {
-      "report_sha256": "4c0163cc48670ae9a8958fdad42794d5bca942498ee7ee2c80eeadfad7c86c17",
+      "report_sha256_without_run_id": "fe53f7645952ea9aa372a1a9f80da5316d6c76e33bd981817522c66f4797ef18",
       "run_id": "backtest-fc6d5b4f08393a2fdb30cb124eadb916"
     },
     "momentum_breakout": {
-      "report_sha256": "2a5dba49b0a72c1222c337b7a07834259e8a99d89f4c3f5629818c6bb63847e8",
-      "run_id": "backtest-3e77c78d9e11318e170d8cc5bb63ee2c"
+      "report_sha256_without_run_id": "66c1a20cf4eab34ae58fdef1e525bc07e7638cced3f0a7266e9a4b1cf27ca998"
     }
   }
 }

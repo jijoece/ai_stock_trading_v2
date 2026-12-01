@@ -31,6 +31,10 @@ GOLDEN_PATH = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "backte
 STRATEGY_IDS = ("momentum_breakout", "mean_reversion", "event_catalyst")
 SYMBOLS = ("AAA", "BBB", "CCC")
 RUNNER_START, RUNNER_END = date(2023, 1, 3), date(2024, 12, 31)
+# momentum_breakout's scanner hashes factor values from statistics.pstdev, whose last float digits differ
+# between Python 3.10/3.11 (CI) and 3.14 (local), so its signal IDs and run ID are interpreter-specific.
+# Its report minus the run ID is identical across interpreters, so that is what the runner check pins.
+RUNNER_RUN_ID_STABLE = ("mean_reversion",)
 
 
 def _default(value):
@@ -142,9 +146,12 @@ def compute_golden() -> dict:
             initial_cash=Decimal("100000"), data_source="fixture", snapshot_path=None, benchmark="SPY",
             env={}, now=datetime(2025, 1, 15, tzinfo=timezone.utc),
         )
-        golden["runner"][strategy_id] = {
-            "run_id": report["run"]["backtest_run_id"], "report_sha256": _digest(report),
-        }
+        without_run_id = json.loads(json.dumps(report, default=_default))
+        del without_run_id["run"]["backtest_run_id"]
+        entry = {"report_sha256_without_run_id": _digest(without_run_id)}
+        if strategy_id in RUNNER_RUN_ID_STABLE:
+            entry["run_id"] = report["run"]["backtest_run_id"]
+        golden["runner"][strategy_id] = entry
     return golden
 
 
@@ -176,5 +183,5 @@ def test_engine_run_ids_and_payloads_are_byte_identical(current, golden, strateg
 
 
 @pytest.mark.parametrize("strategy_id", ("momentum_breakout", "mean_reversion"))
-def test_runner_reports_and_run_ids_are_byte_identical(current, golden, strategy_id):
+def test_runner_reports_are_byte_identical_and_stable_run_ids_unchanged(current, golden, strategy_id):
     assert current["runner"][strategy_id] == golden["runner"][strategy_id]
