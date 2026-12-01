@@ -175,10 +175,14 @@ not yet available are ignored, and indicators read a bounded trailing window. Th
 signal carries the setup and exit rule as reason codes (`setup:A`,
 `signal_exit:close_above_sma_5`, `signal_exit:range_midpoint`, `signal_exit:range_top`)
 and, for setup B, the range exit level frozen at the signal (`exit_level`).
-Earnings coverage is per symbol (`earnings_inputs` over `load_earnings_csv` rows): a
-symbol with no row in the CSV is excluded, and a report date from the signal session
-through `maximum_holding_days + 1` trading sessions later blocks entry. Thin coverage
-shows up as `earnings_not_covered` exclusions in the reason codes.
+Earnings coverage is per holding window (`earnings_inputs` over `load_earnings_csv` rows,
+then `earnings_window_covered`): a report date from the signal session through
+`maximum_holding_days + 1` trading sessions later blocks entry, and otherwise the window
+must lie between two consecutive recorded reports at most `MAX_REPORT_GAP_DAYS` (130)
+calendar days apart. A symbol with no row, a window before its first or after its last
+recorded report, or a window inside a longer gap (a missed quarter) is excluded, never
+assumed clear. Thin coverage shows up as `earnings_not_covered` exclusions in the reason
+codes; a CSV that only covers recent quarters leaves earlier windows without entries.
 
 ## Engine options for volatile_swing (volatile-swing Step 3)
 
@@ -195,7 +199,11 @@ reason `SIGNAL_EXIT`. Exit order per session: `STOP_GAP`, `STOP`, `SIGNAL_EXIT`,
 `volatile_swing_backtest_configuration()` builds the engine configuration (10 bps base
 slippage, 2x on stop exits, fixed ATR stop, no target) from the `volatile_swing:` block;
 the engine's own `slippage_bps` default stays 0. When several signals compete for the last
-slot in one session the engine takes them in `signal_id` order, not by ATR rank.
+slot in one session the engine takes them in `signal_id` order unless they carry the opt-in
+`EntrySignal.entry_priority` (lower first; added to the signal-set hash only when set).
+`run_strategy_backtest(..., preserve_signal_order=True)` sets it from the order of the
+supplied signals; the volatile_swing runner passes each session's signals ranked by
+`order_candidates` and uncapped, so free slots go to the best-ranked candidates that fill.
 
 ## Baselines, gate and report for volatile_swing (volatile-swing Step 4)
 
@@ -215,8 +223,11 @@ Report contents: per-setup metrics, exit reasons (`SIGNAL_EXIT`, `STOP`, `STOP_G
 `TIME`), survivorship coverage (delisted names included and a thin-coverage caveat),
 the ten in-sample results, and the gate verdict from `evaluate_gate()` per setup: at
 least 100 trades, expectancy above zero after costs, Sharpe above SPY, Sharpe above the
-random-entry 95th percentile, maximum drawdown at most 20%. A missing value fails its
-check. Sharpe is the sqrt(252)-annualised mean over sample standard deviation of
+random-entry 95th percentile, maximum drawdown at most 20%, and no stale position marks
+(`no_stale_position_marks`: `summarize_backtest` reports `missing_position_bars`, the
+sessions on which an open position had no bar and was valued at its last close, typically
+a delisted name left open; it must be zero). A missing value fails its check. A grid
+configuration with any stale mark cannot be the in-sample winner. Sharpe is the sqrt(252)-annualised mean over sample standard deviation of
 consecutive-session equity returns, risk-free rate zero, computed identically for the
 strategy, SPY and every random run. The context baselines never decide the gate.
 Running it against real data (fetch, sweep, freeze, single out-of-sample run) is
@@ -247,15 +258,47 @@ export FREEZE_DATE=YYYY-MM-DD    # the closed session that ends the out-of-sampl
 broker or order endpoint; reads `ALPACA_MARKET_DATA_API_KEY` / `ALPACA_MARKET_DATA_API_SECRET`
 from the environment). One call per symbol, about 0.35 s apart, so a full export takes a
 long time and nothing is written until it finishes. It takes the common-stock candidates
-of `data/alpaca-assets.csv` (active and delisted) plus SPY. Delisted (inactive) names may
-end before the last session or have no bars; they are kept or skipped, never fatal. Every
-other symbol must have a bar on the last closed session. The file is never overwritten.
+of `data/alpaca-assets.csv` (active and delisted) plus SPY. Any candidate may end before
+the last session or have no bars; it is kept or skipped, never fatal. That covers delisted
+names and "active" listings that stopped trading, such as stale SPACs or halted names; both
+are a delisting in a backtest. SPACs are also excluded by name. Only the benchmark (SPY) must
+have a bar on the last closed session. The file is never overwritten.
+
+The fetch requests Alpaca's consolidated `sip` feed by default (`--feed sip`, printed in the
+result). The `iex` feed, the client's default elsewhere, starts on 2020-07-27 and carries
+only IEX's share of volume, which would cut the in-sample window short and shrink every
+dollar-volume figure the universe screen reads. The free plan refuses only recent SIP data,
+and the freeze date is already closed.
 
 ```bash
 .venv/bin/python3 scripts/volatile_swing_step7.py fetch \
   --assets-csv data/alpaca-assets.csv \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --start 2018-01-01 --freeze-date "$FREEZE_DATE"
+```
+
+**(a2) Earnings dates** (OPERATOR ONLY for `fetch`: SEC EDGAR over the network with the
+configured contact User-Agent, `sec.user_agent_contact`; no key, no broker). The earnings
+guard needs report dates for every symbol from before the in-sample start, which the
+intraday-gap earnings CSV (FMP free plan, about one year) cannot supply. `scripts/volatile_swing_earnings.py`
+reads them from SEC Form 8-K and 8-K/A filings with Item 2.02 ("Results of Operations"):
+the report date is the New York date of the filing's acceptance. `fetch` saves each
+symbol's 8-K history back to `--since` (default 2017-01-01), including the older filing
+pages the main submissions document leaves out, under `data/raw/sec-history/`. It can run
+during the snapshot fetch with `--assets-csv` (every candidate), and resumes: rerun it until
+it exits `0` with `complete: true` (exit `3` means work is left). Symbols the SEC ticker
+index does not know (`no_cik`, usually delisted or renamed) are permanent gaps. `build`
+(offline) writes the date-only CSV (`symbol,report_date,source,captured_at`) for the
+snapshot's symbols. A symbol without a file or without an Item 2.02 8-K gets no row and is
+never assumed clear, so it takes no entries; that includes most delisted names, foreign
+filers (6-K, not 8-K) and ETFs. The index maps today's tickers, so a recycled ticker can
+carry another company's dates; each raw file records the SEC entity name for audit.
+`sweep` and `oos` accept this CSV or the intraday-gap CSV as `--earnings-csv`.
+
+```bash
+.venv/bin/python3 scripts/volatile_swing_earnings.py fetch --assets-csv data/alpaca-assets.csv
+.venv/bin/python3 scripts/volatile_swing_earnings.py build \
+  --snapshot data/backtests/volatile-swing.snapshot.json --end "$FREEZE_DATE"
 ```
 
 **(b) In-sample sweep** (offline; reads the local snapshot, never fetches). It runs the ten
@@ -272,7 +315,7 @@ nothing can be frozen (record that in section 5.1).
 .venv/bin/python3 scripts/volatile_swing_step7.py sweep \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --assets-csv data/alpaca-assets.csv \
-  --earnings-csv data/earnings.csv \
+  --earnings-csv data/volatile-swing-earnings.csv \
   --freeze-date "$FREEZE_DATE" \
   --report-dir reports/volatile-swing
 ```
@@ -307,7 +350,7 @@ can only be completed by the identical run. Run it once.
   --frozen-params config/volatile-swing-frozen.json \
   --snapshot data/backtests/volatile-swing.snapshot.json \
   --assets-csv data/alpaca-assets.csv \
-  --earnings-csv data/earnings.csv \
+  --earnings-csv data/volatile-swing-earnings.csv \
   --report-dir reports/volatile-swing-oos
 git add config/volatile-swing-frozen.oos-ledger.json
 git commit -m "Record the volatile_swing out-of-sample run"

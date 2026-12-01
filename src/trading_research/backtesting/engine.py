@@ -61,7 +61,17 @@ def _signal_row(signal: EntrySignal) -> dict:
             "kind": signal.signal_exit.kind, "sma_days": signal.signal_exit.sma_days,
             "level": str(signal.signal_exit.level) if signal.signal_exit.level is not None else None,
         }
+    # Likewise only a ranked signal gains this key: the rank changes which signal fills a contested slot.
+    if signal.entry_priority is not None:
+        row["entry_priority"] = signal.entry_priority
     return row
+
+
+def _entry_order(signal: EntrySignal) -> tuple:
+    """Entry processing order: by signal session, then the strategy's rank when given (ranked before
+    unranked), then signal id. With no ranks this is exactly the legacy (session, signal id) order."""
+    priority = signal.entry_priority
+    return (signal.generated_after_session, priority is None, priority or 0, signal.signal_id)
 
 
 def _signal_set_hash(signals: tuple[EntrySignal, ...]) -> str:
@@ -219,7 +229,7 @@ def run_backtest(
 
     eligible_signals: dict[object, list[EntrySignal]] = {}
     rejected: list[dict] = []
-    for signal in sorted(signals, key=lambda item: (item.generated_after_session, item.signal_id)):
+    for signal in sorted(signals, key=_entry_order):
         if signal.symbol not in bars_by_symbol:
             rejected.append({"signal_id": signal.signal_id, "reason": "UNKNOWN_SYMBOL"})
             continue

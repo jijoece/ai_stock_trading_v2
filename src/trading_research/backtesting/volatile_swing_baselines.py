@@ -247,10 +247,26 @@ def equity_curve(result: BacktestResult) -> list[Decimal]:
     return [state.equity for state in result.daily_states]
 
 
+MISSING_POSITION_BAR = "MISSING_POSITION_BAR"
+
+
+def missing_position_bar_count(result: BacktestResult) -> int:
+    """Sessions on which an open position had no bar, so the engine marked it at its last close.
+
+    A delisted name that stops producing bars stays open and is valued at that stale close for the
+    rest of the run; any such mark makes the run's equity, drawdown and Sharpe unreliable."""
+    return sum(1 for item in result.unresolved_evaluations if item.endswith(f":{MISSING_POSITION_BAR}"))
+
+
 def summarize_backtest(result: BacktestResult, metrics: StrategyBacktestMetrics) -> dict[str, Any]:
-    """The per-setup figures the gate and the report read; Sharpe uses the module's one definition."""
+    """The per-setup figures the gate and the report read; Sharpe uses the module's one definition.
+
+    `missing_position_bars` counts stale position marks; the gate and the tuning winner selection
+    fail closed on any."""
     curve = equity_curve(result)
     return {
+        "unresolved_count": len(result.unresolved_evaluations),
+        "missing_position_bars": missing_position_bar_count(result),
         "backtest_run_id": result.backtest_run_id,
         "trades": metrics.number_of_trades,
         "signals": metrics.number_of_signals,
@@ -465,18 +481,25 @@ class GateResult:
         return tuple(check.name for check in self.checks if not check.passed)
 
 
-GATE_CHECK_NAMES = ("min_trades", "positive_expectancy", "sharpe_above_spy", "sharpe_above_random_p95", "max_drawdown")
+GATE_CHECK_NAMES = (
+    "min_trades", "positive_expectancy", "sharpe_above_spy", "sharpe_above_random_p95", "max_drawdown",
+    "no_stale_position_marks",
+)
 
 
 def evaluate_gate(
     *, setup: str, trades: int, expectancy: Decimal | None, sharpe: Decimal | None,
     max_drawdown: Decimal | None, spy_sharpe: Decimal | None, random_p95_sharpe: Decimal | None,
+    missing_position_bars: int | None,
     min_trades: int = GATE_MIN_TRADES, max_drawdown_limit: Decimal = GATE_MAX_DRAWDOWN,
 ) -> GateResult:
-    """Plan section 6 for one setup's out-of-sample result. All five checks must hold.
+    """Plan section 6 for one setup's out-of-sample result. All checks must hold.
 
-    Pure, and fail-closed: a missing value (no trades, undefined Sharpe, no random p95) fails its check.
-    `max_drawdown` may be given as the engine's non-positive fraction or as a magnitude."""
+    Pure, and fail-closed: a missing value (no trades, undefined Sharpe, no random p95, unknown
+    stale-mark count) fails its check. `max_drawdown` may be given as the engine's non-positive
+    fraction or as a magnitude. `missing_position_bars` (from `summarize_backtest`) must be zero: an
+    open position valued at a stale close (typically a delisted name) makes every other figure
+    unreliable, so the run cannot pass."""
     checks = (
         GateCheck("min_trades", trades >= min_trades, trades, min_trades),
         GateCheck("positive_expectancy", expectancy is not None and expectancy > 0, expectancy, Decimal(0)),
@@ -492,6 +515,10 @@ def evaluate_gate(
         GateCheck(
             "max_drawdown", max_drawdown is not None and abs(max_drawdown) <= max_drawdown_limit,
             None if max_drawdown is None else abs(max_drawdown), max_drawdown_limit,
+        ),
+        GateCheck(
+            "no_stale_position_marks", missing_position_bars is not None and missing_position_bars == 0,
+            missing_position_bars, 0,
         ),
     )
     return GateResult(setup=setup, passed=all(check.passed for check in checks), checks=checks)

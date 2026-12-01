@@ -58,7 +58,7 @@ def signal_exit_rule_from_signal(signal: StrategySignal) -> SignalExitRule | Non
 
 
 def strategy_signal_to_entry_signal(
-    signal: StrategySignal, *, quantity_hint: Decimal = DEFAULT_QUANTITY_HINT,
+    signal: StrategySignal, *, quantity_hint: Decimal = DEFAULT_QUANTITY_HINT, entry_priority: int | None = None,
 ) -> EntrySignal:
     if signal.status != StrategyStatus.ELIGIBLE:
         raise BacktestError(f"only ELIGIBLE signals can be backtested, got {signal.status}")
@@ -82,6 +82,7 @@ def strategy_signal_to_entry_signal(
         maximum_holding_sessions=signal.expected_holding_period,
         strategy_signal_id=signal_id,
         signal_exit=signal_exit_rule_from_signal(signal),
+        entry_priority=entry_priority,
     )
 
 
@@ -95,8 +96,14 @@ class StrategyBacktestResult:
 def run_strategy_backtest(
     *, strategy_id: str, signals: tuple[StrategySignal, ...], configuration: BacktestConfiguration,
     data_provider: HistoricalDataProvider, regime_by_date: dict | None = None, conn=None,
-    run_context: dict | None = None, history_start: date | None = None,
+    run_context: dict | None = None, history_start: date | None = None, preserve_signal_order: bool = False,
 ) -> StrategyBacktestResult:
+    """Backtest one strategy's ELIGIBLE signals on the shared engine.
+
+    `preserve_signal_order=True` passes each signal's position in `signals` to the engine as its
+    `entry_priority`, so among signals generated after the same session the earlier one takes a
+    contested open slot (the caller's ranking, e.g. `volatile_swing.order_candidates`). The default
+    keeps the engine's legacy signal-id order and run IDs."""
     strategy_signals = tuple(
         s for s in signals if s.strategy_id == strategy_id and s.status == StrategyStatus.ELIGIBLE
     )
@@ -113,7 +120,10 @@ def run_strategy_backtest(
         )
     strategy_version = next(iter(versions), None)
     strategy_config_hash = next(iter(config_hashes), None)
-    entry_signals = tuple(strategy_signal_to_entry_signal(s) for s in strategy_signals)
+    entry_signals = tuple(
+        strategy_signal_to_entry_signal(s, entry_priority=index if preserve_signal_order else None)
+        for index, s in enumerate(strategy_signals)
+    )
     result = run_backtest(
         configuration=configuration, data_provider=data_provider, signals=entry_signals, conn=conn,
         strategy_id=strategy_id, strategy_version=strategy_version, strategy_config_hash=strategy_config_hash,

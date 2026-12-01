@@ -443,3 +443,107 @@ def test_backtest_configuration_builder_sets_the_strategy_costs_and_options():
     assert _configuration_hash(config) != _configuration_hash(
         BacktestConfiguration(start_date=config.start_date, end_date=config.end_date, symbols=("AAA",), initial_cash=D("100000")),
     )
+
+
+# -- ranked slot filling (review finding, PR 47) ---------------------------------------------------
+# The engine took competing entries in signal-id order, so the strategy's rank (lowest RSI(2) first) was
+# lost whenever fewer slots were free than there were candidates.
+
+
+def test_entry_priority_absent_leaves_the_signal_set_hash_unchanged_and_present_changes_it():
+    plain = _signal()
+    ranked = EntrySignal(**{**plain.__dict__, "entry_priority": 0})
+    other = EntrySignal(**{**plain.__dict__, "entry_priority": 1})
+    assert _signal_set_hash((plain,)) == _signal_set_hash((_signal(),))
+    assert len({_signal_set_hash((plain,)), _signal_set_hash((ranked,)), _signal_set_hash((other,))}) == 3
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5])
+def test_entry_priority_must_be_a_non_negative_integer(bad):
+    with pytest.raises(BacktestError, match="entry_priority"):
+        EntrySignal(**{**_signal().__dict__, "entry_priority": bad})
+
+
+def test_engine_fills_a_contested_slot_by_entry_priority_not_signal_id():
+    first = EntrySignal(**{**_signal("AAA", holding=20).__dict__, "signal_id": "sig-a", "entry_priority": 1})
+    second = EntrySignal(**{**_signal("BBB", holding=20).__dict__, "signal_id": "sig-b", "entry_priority": 0})
+    result = _run(FLAT, signals=(first, second), symbols=("AAA", "BBB"), max_open_positions=1)
+    assert [fill.symbol for fill in _buys(result)] == ["BBB"]
+    legacy = _run(
+        FLAT, signals=(_signal("AAA", holding=20), _signal("BBB", holding=20)), symbols=("AAA", "BBB"),
+        max_open_positions=1,
+    )
+    assert [fill.symbol for fill in _buys(legacy)] == ["AAA"]  # no ranks: unchanged signal-id order
+
+
+def _ranked_signal(symbol: str, rsi2: float, session_index: int) -> StrategySignal:
+    return StrategySignal(
+        strategy_id="volatile_swing", strategy_version="1.0.0", symbol=symbol, signal_timestamp=NOW,
+        data_as_of=datetime.combine(_session(session_index), time(21), tzinfo=timezone.utc),
+        status=StrategyStatus.ELIGIBLE, signal_strength=0.5, entry_reference=D("100"), limit_reference=D("100"),
+        invalidation_price=D("94"), initial_stop_reference=D("94"), target_reference=None,
+        expected_holding_period=5, reason_codes=("setup:A", "entry:rsi2_below_threshold", "signal_exit:close_above_sma_5"),
+        factor_values={"rsi2": rsi2, "atr": 2.0, "close": 100.0}, data_quality="complete", configuration_hash="cfg",
+    )
+
+
+def test_five_open_positions_leave_the_sixth_slot_to_the_strategy_ranked_winner():
+    from trading_research.backtesting import volatile_swing_report as vr
+    from trading_research.strategies.backtest_adapter import run_strategy_backtest
+    from trading_research.strategies.contracts import derive_strategy_signal_content_id
+
+    held = [_ranked_signal(f"H{i}", 1.0, ENTRY_INDEX - 1) for i in range(5)]
+    best = _ranked_signal("BEST", 1.0, ENTRY_INDEX + 1)
+    # A worse-ranked rival whose content id sorts first, so signal-id order would pick it.
+    rival = next(
+        candidate for candidate in (_ranked_signal(f"R{i}", 8.0, ENTRY_INDEX + 1) for i in range(50))
+        if derive_strategy_signal_content_id(candidate) < derive_strategy_signal_content_id(best)
+    )
+    symbols = tuple(sorted({s.symbol for s in (*held, best, rival)}))
+    rows = WARMUP + [(100, 101, 99, 100)] * 9
+    config = _config(symbols, rows_len=len(rows), max_open_positions=6, risk_fraction=D("0.001"))
+    provider = FixtureHistoricalDataProvider({symbol: _bars(rows, symbol) for symbol in symbols})
+    signals = vr._rank_signals((rival, *held, best))
+
+    def entered(preserve: bool) -> list[str]:
+        result = run_strategy_backtest(
+            strategy_id="volatile_swing", signals=signals, configuration=config, data_provider=provider,
+            preserve_signal_order=preserve,
+        )
+        return sorted(f.symbol for f in _buys(result.backtest_result) if f.market_date == _session(ENTRY_INDEX + 2))
+
+    assert entered(True) == ["BEST"]
+    assert entered(False) == [rival.symbol]  # the defect: signal-id order took the worse-ranked rival
+
+
+def test_the_volatile_swing_runner_preserves_its_ranking_into_the_engine(monkeypatch):
+    from trading_research.backtesting import volatile_swing_report as vr
+
+    captured: dict = {}
+
+    def fake_run_strategy_backtest(**kwargs):
+        captured.update(kwargs)
+        return "result"
+
+    monkeypatch.setattr(vr, "run_strategy_backtest", fake_run_strategy_backtest)
+    monkeypatch.setattr(vr, "profile_hash", lambda _config: "profile")
+    config = VolatileSwingConfig(
+        enabled=True, setup_a_rsi2_entry=D("10"), setup_a_exit_sma_days=5, setup_b_range_entry_fraction=D("0.20"),
+        setup_b_range_exit="midpoint",
+    )
+    vr.run_configuration(
+        config, "base_A", _session(0), _session(5), universe={}, earnings={}, covered=(), provider=None,
+        bars={}, benchmark="SPY", screening_config=None, snapshot_hash="h", initial_cash=D("100000"),
+    )
+    assert captured["preserve_signal_order"] is True
+
+
+def test_rank_signals_orders_each_session_without_capping():
+    from trading_research.backtesting import volatile_swing_report as vr
+
+    day_one = [_ranked_signal(f"S{i}", float(9 - i), 4) for i in range(8)]
+    day_two = [_ranked_signal("T0", 5.0, 5), _ranked_signal("T1", 2.0, 5)]
+    ranked = vr._rank_signals((*day_two, *day_one))
+    assert [s.symbol for s in ranked] == [f"S{i}" for i in reversed(range(8))] + ["T1", "T0"]
+    counts = vr._session_signal_counts(ranked, 6)
+    assert counts[_session(4)] == 6 and counts[_session(5)] == 2

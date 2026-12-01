@@ -43,7 +43,7 @@ def _row(config_id, *, trades=150, sharpe: str | None = "1.0", expectancy="5", r
     return {
         "config_id": config_id, "setup": setup_of_grid_id(config_id), "trades": trades, "sharpe": sharpe,
         "expectancy": expectancy, "max_drawdown": "-0.05", "total_return": "0.10",
-        "backtest_run_id": run_id or f"run-{config_id}",
+        "backtest_run_id": run_id or f"run-{config_id}", "missing_position_bars": 0,
     }
 
 
@@ -148,6 +148,15 @@ def test_no_configuration_with_enough_trades_means_no_winner():
 def test_a_missing_sharpe_cannot_win():
     rows = [_row(c, sharpe=None) for c in GRID_IDS]
     assert vs7.select_winners(rows) == {"A": None, "B": None}
+
+
+def test_a_configuration_with_stale_position_marks_cannot_win():
+    # Review finding (PR 47): a delisted position valued at its last close must not pick the freeze.
+    rows = [_row(c, sharpe="0.5") for c in GRID_IDS]
+    rows[0] = _row(GRID_IDS[0], sharpe="3.0") | {"missing_position_bars": 2}
+    rows[1] = {k: v for k, v in _row(GRID_IDS[1], sharpe="2.0").items() if k != "missing_position_bars"}
+    winner = vs7.select_winners(rows)["A"]
+    assert winner is not None and winner["config_id"] not in (GRID_IDS[0], GRID_IDS[1])
 
 
 def test_ties_go_to_more_trades_then_grid_order():

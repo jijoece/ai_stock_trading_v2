@@ -258,6 +258,9 @@ Each setup is judged on its own. A setup passes only if all of these hold:
 - Sharpe above SPY buy-and-hold over the same period.
 - Sharpe above the 95th percentile of the 200 random-entry runs.
 - Maximum drawdown ≤ 20% of equity.
+- No open position valued at a stale close (a session with no bar for a held
+  symbol, such as a delisted name). This is a data-validity condition, not a
+  performance threshold: with a stale mark, every figure above is unreliable.
 
 The context baselines are reported but do not decide the gate.
 

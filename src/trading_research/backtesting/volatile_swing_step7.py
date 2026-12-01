@@ -36,7 +36,8 @@ from typing import Any
 
 from ..hashing import hash_config
 from ..strategies.config import StrategyConfigError, VolatileSwingConfig, load_volatile_swing_config
-from ..strategies.earnings_surprise import EarningsSurpriseError, load_earnings_csv
+from ..strategies.earnings_dates import load_earnings_dates
+from ..strategies.earnings_surprise import EarningsSurpriseError
 from ..analysis.screener import load_screening_config
 from .alpaca_history import AlpacaHistoricalDataProvider, read_snapshot
 from .intraday_gap_step7 import (
@@ -62,7 +63,6 @@ from .volatile_swing_report import (
     DEFAULT_RANDOM_RUNS,
     DEFAULT_RANDOM_SEED,
     _trading_sessions,
-    earnings_inputs,  # the report module's own import of the scanner's earnings helper
     render_json,
     render_markdown,
     run_configuration,
@@ -134,8 +134,9 @@ def _dec(value: Any) -> Decimal | None:
 def select_winners(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any] | None]:
     """Per setup, the best in-sample Sharpe among configurations with at least `MIN_TRADES` trades.
 
-    A configuration without a Sharpe cannot win. Ties go to more trades, then to grid order. `None` means
-    no configuration of that setup qualified."""
+    A configuration without a Sharpe cannot win, nor can one whose run marked an open position at a
+    stale close (`missing_position_bars` absent or non-zero, e.g. a delisted name left open). Ties go to
+    more trades, then to grid order. `None` means no configuration of that setup qualified."""
     order = {config_id: index for index, config_id in enumerate(GRID_IDS)}
     winners: dict[str, dict[str, Any] | None] = {"A": None, "B": None}
     best_key: dict[str, tuple] = {}
@@ -143,7 +144,8 @@ def select_winners(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any
         config_id = row["config_id"]
         sharpe = _dec(row.get("sharpe"))
         trades = int(row.get("trades") or 0)
-        if sharpe is None or trades < MIN_TRADES:
+        stale = row.get("missing_position_bars")
+        if sharpe is None or trades < MIN_TRADES or stale is None or int(stale) != 0:
             continue
         setup = setup_of_grid_id(config_id)
         key = (sharpe, trades, -order[config_id])
@@ -331,6 +333,15 @@ def delisted_symbols(asset_meta: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(symbol for symbol in candidate_symbols(asset_meta) if asset_meta[symbol].status == "inactive")
 
 
+def early_end_exempt_symbols(asset_meta: Mapping[str, Any]) -> tuple[str, ...]:
+    """Every candidate, active or delisted: each may stop before the last session or have no bars.
+
+    An "active" listing can stop trading long before the export (a stale SPAC or a halted name), which
+    in a backtest is the same as a delisting. The benchmark is never a candidate, so it alone must still
+    reach the last closed session."""
+    return candidate_symbols(asset_meta)
+
+
 def _check_in_sample(window: tuple[date, date]) -> None:
     start, end = window
     if not start < end:
@@ -416,7 +427,7 @@ def run_in_sample_sweep(
     snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=in_start, end=in_end, env=env, now=now or datetime.now(timezone.utc),
-        delisted=delisted_symbols(asset_meta),
+        delisted=early_end_exempt_symbols(asset_meta),
     )
     if freeze_date is not None and snapshot.end < freeze_date:
         raise Step7Error(
@@ -431,7 +442,7 @@ def run_in_sample_sweep(
             bars[symbol] = found
     if benchmark not in bars:
         raise BacktestError(f"no bars for benchmark {benchmark}")
-    earnings, covered = earnings_inputs(load_earnings_csv(earnings_csv_path))
+    earnings, covered = load_earnings_dates(earnings_csv_path)
     stock_bars = {s: b for s, b in bars.items() if s != benchmark}
     universe = screen_universe(_trading_sessions(in_start, in_end), stock_bars, asset_meta, **options)
     screening_config = load_screening_config(screening_config_path)
@@ -579,7 +590,7 @@ def run_out_of_sample(
     snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=frozen.in_sample[0], end=oos_end, env=env, now=now or datetime.now(timezone.utc),
-        delisted=delisted_symbols(load_asset_meta(asset_meta_path)),
+        delisted=early_end_exempt_symbols(load_asset_meta(asset_meta_path)),
     )
     bindings = _bindings(
         base=base, snapshot=snapshot, names=names, asset_meta_path=asset_meta_path,
@@ -680,6 +691,9 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     fetch.add_argument("--start", type=date.fromisoformat, default=IN_SAMPLE_START)
     fetch.add_argument("--freeze-date", type=date.fromisoformat, required=True)
     fetch.add_argument("--benchmark", default=BENCHMARK)
+    # IEX history starts 2020-07-27 and IEX volume is a small slice of the consolidated tape, which
+    # would shrink the in-sample window and distort the dollar-volume screen; SIP is the default.
+    fetch.add_argument("--feed", choices=("sip", "iex"), default="sip")
 
     sweep = sub.add_parser("sweep", help="OPERATOR ONLY: in-sample sweep of the ten grid configurations")
     inputs(sweep)
@@ -729,10 +743,10 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             snapshot = acquire_snapshot(
                 data_source="alpaca", snapshot_path=snapshot_path, symbols=tuple(sorted({*names, benchmark})),
                 start=args.start, end=args.freeze_date, adjustment="split", env=env,
-                now=datetime.now(timezone.utc), delisted=delisted_symbols(asset_meta),
+                now=datetime.now(timezone.utc), delisted=early_end_exempt_symbols(asset_meta), feed=args.feed,
             )
             print(json.dumps({
-                "snapshot": str(snapshot_path), "snapshot_hash": snapshot.content_hash,
+                "snapshot": str(snapshot_path), "snapshot_hash": snapshot.content_hash, "feed": args.feed,
                 "symbols": len(snapshot.symbols), "fetch_start": snapshot.fetch_start.isoformat(),
                 "end": snapshot.end.isoformat(),
             }, indent=2, sort_keys=True))

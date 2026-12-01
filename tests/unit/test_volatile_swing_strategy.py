@@ -25,7 +25,9 @@ from trading_research.strategies.contracts import (
 from trading_research.strategies.volatile_swing import (
     VolatileSwingStrategy,
     cap_open_slots,
+    MAX_REPORT_GAP_DAYS,
     earnings_blocks_entry,
+    earnings_window_covered,
     order_candidates,
     position_size,
 )
@@ -103,10 +105,16 @@ def _universe(bars: tuple[HistoricalBar, ...], *, eligible: bool = True, symbol:
     }
 
 
+def _bracketing_earnings(bars) -> dict[str, tuple[date, ...]]:
+    """Two recorded reports that bracket (and so cover) every holding window near the last bar."""
+    last = bars[-1].session_date
+    return {SYMBOL: (last - timedelta(days=45), last + timedelta(days=60))}
+
+
 def _strategy(bars, config=None, *, eligible=True, earnings=None, covered=(SYMBOL,)) -> VolatileSwingStrategy:
     return VolatileSwingStrategy(
         config or _config(), universe=_universe(bars, eligible=eligible),
-        earnings=earnings or {}, earnings_covered=covered,
+        earnings=_bracketing_earnings(bars) if earnings is None else earnings, earnings_covered=covered,
     )
 
 
@@ -334,6 +342,55 @@ def test_symbol_without_earnings_coverage_is_excluded_never_assumed_clear():
     bars = _bars(_a_closes([96.0, 91.0]))
     signal = _evaluate(_strategy(bars, _config(**A_ONLY), covered=()), bars)
     assert signal.status is StrategyStatus.NOT_ELIGIBLE and "earnings_not_covered" in signal.reason_codes
+
+
+# Review finding (PR 47): a symbol with any CSV row was treated as covered for every date, so windows
+# before, after or between its recorded reports read as "no earnings".
+
+def _uncovered(earnings_dates: tuple[date, ...], bars=None) -> StrategySignal:
+    bars = bars or _bars(_a_closes([96.0, 91.0]))
+    signal = _evaluate(_strategy(bars, _config(**A_ONLY), earnings={SYMBOL: earnings_dates}), bars)
+    assert signal.status is StrategyStatus.NOT_ELIGIBLE
+    assert signal.reason_codes == ("setup:A", "earnings_not_covered")
+    assert signal.limit_reference is None
+    return signal
+
+
+def test_a_window_years_before_the_only_recorded_report_is_not_covered():
+    # Bars run through 2023; evaluate the same signal shape in 2018 with only a 2025 report recorded.
+    bars = _bars(_a_closes([96.0, 91.0]), start=date(2018, 1, 2))
+    assert bars[-1].session_date.year == 2018
+    _uncovered((date(2025, 12, 10),), bars)
+
+
+def test_a_window_with_only_future_reports_is_not_covered():
+    bars = _bars(_a_closes([96.0, 91.0]))
+    session = bars[-1].session_date
+    _uncovered((session + timedelta(days=60), session + timedelta(days=150)), bars)
+
+
+def test_a_window_with_only_historical_reports_is_not_covered():
+    bars = _bars(_a_closes([96.0, 91.0]))
+    session = bars[-1].session_date
+    _uncovered((session - timedelta(days=150), session - timedelta(days=60)), bars)
+
+
+def test_a_window_inside_an_internal_gap_is_not_covered():
+    bars = _bars(_a_closes([96.0, 91.0]))
+    session = bars[-1].session_date
+    # A missed quarter: the bracketing reports are ~180 days apart.
+    _uncovered((session - timedelta(days=90), session + timedelta(days=90)), bars)
+
+
+def test_window_coverage_boundaries():
+    session = date(2024, 3, 11)
+    end = add_trading_days(session, 6)
+    before = session - timedelta(days=30)
+    assert earnings_window_covered(session, (before, before + timedelta(days=MAX_REPORT_GAP_DAYS)), 5)
+    assert not earnings_window_covered(session, (before, before + timedelta(days=MAX_REPORT_GAP_DAYS + 1)), 5)
+    assert not earnings_window_covered(session, (before, end), 5)  # a report on the last window day
+    assert not earnings_window_covered(session, (session, end + timedelta(days=1)), 5)  # nothing before
+    assert not earnings_window_covered(session, (), 5)
 
 
 def test_stale_data_and_failed_gates_fail_closed():

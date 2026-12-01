@@ -94,9 +94,12 @@ def build_strategy(strategy_id: str, config_path: Path | str | None) -> Candidat
 def acquire_snapshot(
     *, data_source: str, snapshot_path: Path | str | None, symbols: tuple[str, ...], start: date, end: date,
     adjustment: str, env: Mapping[str, str] | None, now: datetime, delisted: Collection[str] = (),
+    feed: str = "iex",
 ) -> HistoricalSnapshot:
     """`delisted` (default none) exempts those symbols from the final-session and presence checks; only a
-    survivorship-aware research runner passes it, so delisted names can stay in its universe."""
+    survivorship-aware research runner passes it, so delisted names can stay in its universe. `feed` is the
+    Alpaca bar feed for a fetch (`iex` by default; `sip` for consolidated history before mid-2020 and
+    consolidated volume)."""
     as_of = min(datetime.combine(end, time(23, 59, 59), tzinfo=timezone.utc), now)
     if data_source == "fixture":
         if snapshot_path is None:
@@ -110,7 +113,7 @@ def acquire_snapshot(
             "--snapshot is required with --data-source alpaca so the run can be repeated offline"
         )
     return load_or_fetch_snapshot(
-        snapshot_path, client_factory=lambda: alpaca_client_from_environment(env), symbols=symbols,
+        snapshot_path, client_factory=lambda: alpaca_client_from_environment(env, feed=feed), symbols=symbols,
         start=start, end=end, adjustment=adjustment, as_of=as_of, provider=SNAPSHOT_PROVIDER, delisted=delisted,
     )
 

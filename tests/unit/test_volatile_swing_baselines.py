@@ -167,7 +167,7 @@ def test_survivorship_with_no_delisted_data_is_thin():
 
 PASSING: dict[str, Any] = dict(
     setup="A", trades=150, expectancy=D("12.5"), sharpe=D("1.4"), max_drawdown=D("-0.15"),
-    spy_sharpe=D("0.9"), random_p95_sharpe=D("1.1"),
+    spy_sharpe=D("0.9"), random_p95_sharpe=D("1.1"), missing_position_bars=0,
 )
 
 
@@ -200,10 +200,55 @@ def test_gate_boundaries_pass_at_exactly_the_limits():
     assert result.passed
 
 
-@pytest.mark.parametrize("missing", ["expectancy", "sharpe", "max_drawdown", "spy_sharpe", "random_p95_sharpe"])
+@pytest.mark.parametrize("missing", [
+    "expectancy", "sharpe", "max_drawdown", "spy_sharpe", "random_p95_sharpe", "missing_position_bars",
+])
 def test_gate_fails_closed_on_missing_values(missing):
     result = evaluate_gate(**{**PASSING, missing: None})
     assert not result.passed and result.failures
+
+
+# Review finding (PR 47): an open position whose series ended (a delisted name) stayed valued at its last
+# close and the gate never saw it. Any stale mark now fails the gate on its own.
+
+def test_any_stale_position_mark_fails_the_gate_on_its_own():
+    result = evaluate_gate(**{**PASSING, "missing_position_bars": 1})
+    assert not result.passed and result.failures == ("no_stale_position_marks",)
+
+
+def _terminating_run():
+    """AAA trades all 12 sessions; DEL is entered at session 5 and its bars stop after session 7."""
+    from trading_research.backtesting.configuration import BacktestConfiguration
+    from trading_research.backtesting.engine import run_backtest
+    from trading_research.backtesting.models import EntrySignal
+    from trading_research.strategies.strategy_metrics import compute_strategy_metrics
+
+    full = make_bars("AAA", [100.0] * 12)
+    ended = make_bars("DEL", [50.0] * 8)
+    days = session_dates(date(2024, 1, 2), 12)
+    signal = EntrySignal(
+        signal_id="sig-DEL", symbol="DEL", generated_after_session=days[4], limit_price=D("50"),
+        quantity_hint=D("10"), initial_stop_reference=D("40"), maximum_holding_sessions=20,
+    )
+    config = BacktestConfiguration(
+        start_date=days[0], end_date=days[-1], symbols=("AAA", "DEL"), initial_cash=D("100000"),
+        atr_period=2, maximum_holding_market_days=20,
+    )
+    result = run_backtest(
+        configuration=config, data_provider=FixtureHistoricalDataProvider({"AAA": full, "DEL": ended}),
+        signals=(signal,),
+    )
+    return result, compute_strategy_metrics(result, (signal,))
+
+
+def test_a_position_whose_series_ends_mid_window_is_counted_and_fails_the_gate():
+    result, metrics = _terminating_run()
+    assert any(fill.symbol == "DEL" and fill.side == "BUY" for fill in result.fills)
+    summary = vb.summarize_backtest(result, metrics)
+    assert summary["missing_position_bars"] == 4  # sessions 8-11 marked at the stale session-7 close
+    assert summary["unresolved_count"] >= summary["missing_position_bars"]
+    gate = evaluate_gate(**{**PASSING, "missing_position_bars": summary["missing_position_bars"]})
+    assert "no_stale_position_marks" in gate.failures and not gate.passed
 
 
 # ---- the ten grid configurations ----------------------------------------------------------------
@@ -334,6 +379,7 @@ def _summary(run_id="run", trades=120, expectancy=D("5"), sharpe=D("1.2")):
         "backtest_run_id": run_id, "trades": trades, "signals": trades, "expectancy": expectancy,
         "win_rate": D("0.55"), "profit_factor": D("1.3"), "average_holding_sessions": D("3"), "exposure": D("0.4"),
         "total_return": D("0.12"), "max_drawdown": D("-0.10"), "sharpe": sharpe,
+        "unresolved_count": 0, "missing_position_bars": 0,
         "exit_reasons": {"SIGNAL_EXIT": 70, "STOP": 20, "STOP_GAP": 2, "TIME": 28},
     }
 
@@ -371,6 +417,14 @@ def test_report_judges_each_setup_on_its_own():
     report = _report()
     assert report["gate"]["A"]["verdict"] == "PASS"
     assert report["gate"]["B"]["verdict"] == "FAIL" and report["gate"]["B"]["failures"] == ["min_trades"]
+
+
+def test_report_gate_fails_a_setup_with_stale_position_marks_or_no_count():
+    stale = _summary("a") | {"missing_position_bars": 3, "random_entry": _random_block("A")}
+    assert _report(setups={"A": stale})["gate"]["A"]["failures"] == ["no_stale_position_marks"]
+    unknown = {k: v for k, v in _summary("a").items() if k != "missing_position_bars"}
+    unknown["random_entry"] = _random_block("A")
+    assert _report(setups={"A": unknown})["gate"]["A"]["verdict"] == "FAIL"
 
 
 def test_report_gate_uses_the_random_p95_of_the_same_setup():

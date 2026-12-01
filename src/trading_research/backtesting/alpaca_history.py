@@ -70,6 +70,12 @@ def warmup_start(start: date, sessions: int = DEFAULT_WARMUP_SESSIONS) -> date:
     return start - timedelta(days=math.ceil(sessions * 7 / 5) + _WARMUP_CALENDAR_PADDING_DAYS)
 
 
+def _valid_ohlc(bar: PriceBar) -> bool:
+    """The OHLC rules `HistoricalBar` enforces: positive prices, open and close inside [low, high]."""
+    return (min(bar.open, bar.high, bar.low, bar.close) > 0 and bar.low <= bar.high
+            and bar.low <= bar.open <= bar.high and bar.low <= bar.close <= bar.high)
+
+
 def price_bar_to_historical(
     bar: PriceBar, *, adjustment: str, provider: str = SNAPSHOT_PROVIDER,
 ) -> HistoricalBar:
@@ -172,7 +178,9 @@ def fetch_snapshot(
 
     `delisted` names symbols the caller knows are delisted (volatile_swing keeps them for survivorship): such a
     symbol may end before the last closed session, and one with no history in the range is left out of the
-    snapshot instead of failing the fetch. Every other symbol is checked exactly as before."""
+    snapshot instead of failing the fetch. An exempt symbol with invalid bars (zero split-adjusted prices)
+    starts after its last invalid bar, or is left out if none remain. Every other symbol is checked as before,
+    and an invalid bar fails the fetch naming the symbol and session."""
     _check_adjustment(adjustment)
     _check_provider(provider)
     if as_of.tzinfo is None:
@@ -194,6 +202,13 @@ def fetch_snapshot(
             raise BacktestError(f"market data fetch failed for {symbol}: {type(exc).__name__}") from None
         if any(bar.provider != provider for bar in raw):
             raise BacktestError(f"{symbol}: provider returned bars not labelled {provider!r}")
+        invalid = [index for index, bar in enumerate(raw) if not _valid_ohlc(bar)]
+        if invalid and symbol in exempt:
+            # Repeated reverse splits adjust early prices to zero; the symbol's history starts after the
+            # last invalid bar, so it stays contiguous. Exempt (volatile_swing candidate) symbols only.
+            raw = tuple(raw)[invalid[-1] + 1:]
+        elif invalid:
+            raise BacktestError(f"{symbol} {raw[invalid[0]].session_date}: bar OHLC values are invalid")
         converted = tuple(price_bar_to_historical(bar, adjustment=adjustment, provider=provider) for bar in raw)
         # A session that has not closed by `as_of` is incomplete data: drop it.
         known = tuple(bar for bar in converted if bar.available_at <= as_of)

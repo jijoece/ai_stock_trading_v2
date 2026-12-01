@@ -11,10 +11,12 @@ broker, a model or a scheduler, and the report never changes activation. A crede
 happens only when the operator asks for `data_source="alpaca"` and the snapshot file is missing
 (`acquire_snapshot`); tests use the fixture source.
 
+Slot filling: the runner ranks each session's signals with `order_candidates` and passes that order to
+the engine (`preserve_signal_order`), so when fewer slots are free than there are candidates, the
+best-ranked candidates that actually fill take them. Signals are not pre-capped: a held symbol or an
+unfilled limit leaves its slot to the next-ranked candidate.
+
 Known limitations, stated in the report caveats:
-* Competing entries for the last open slot are taken by the engine in signal-id order. The runner
-  pre-ranks each session's signals with `order_candidates` and keeps at most `max_open_positions`, which
-  bounds but does not fully reproduce rank-ordered slot filling.
 * Random-entry baselines follow the exit conventions documented in `volatile_swing_baselines`.
 """
 from __future__ import annotations
@@ -33,11 +35,10 @@ from ..evaluation.market_calendar import is_trading_day, next_trading_session
 from ..strategies.backtest_adapter import run_strategy_backtest
 from ..strategies.config import VolatileSwingConfig, load_volatile_swing_config
 from ..strategies.contracts import StrategySignal
-from ..strategies.earnings_surprise import load_earnings_csv
+from ..strategies.earnings_dates import load_earnings_dates
 from ..strategies.volatile_swing import (
     STRATEGY_ID,
     VolatileSwingStrategy,
-    earnings_inputs,
     order_candidates,
     volatile_swing_backtest_configuration,
 )
@@ -78,9 +79,10 @@ BASE_CAVEATS = (
     "returns with a zero risk-free rate, computed the same way for the strategy, SPY and every random run.",
     "Costs are the strategy's own: base slippage per side, a multiple of it on STOP and STOP_GAP exits, and "
     "any per-order fee in the engine configuration. Expectancy is mean realised P/L per closed trade after those costs.",
-    "Competing entries for the last open slot are taken by the engine in signal-id order; the runner "
-    "pre-ranks each session's signals and caps them at max_open_positions, which only approximates "
-    "rank-ordered slot filling.",
+    "Open slots are filled in the strategy's rank order (setup A by lowest RSI(2), setup B closest to the "
+    "range bottom, ties by symbol); candidates beyond the free slots are rejected by the engine's position cap.",
+    "Any open position marked at a stale close (no bar for the session, e.g. a delisted name) fails the "
+    "gate (no_stale_position_marks) and disqualifies a configuration from the in-sample winner selection.",
     "Random-entry baselines: setup B entries use a range exit level from their own prior 20-session range "
     "and fall back to stop/time exits when the close is already at or above it; earnings guards are not applied.",
     "The context baselines (mean_reversion, equal-weight universe) are reported but do not decide the gate.",
@@ -130,6 +132,7 @@ def build_report(
             setup=setup, trades=figures["trades"], expectancy=figures["expectancy"], sharpe=figures["sharpe"],
             max_drawdown=figures["max_drawdown"], spy_sharpe=spy.get("sharpe"),
             random_p95_sharpe=random_entry["sharpe"]["p95"],
+            missing_position_bars=figures.get("missing_position_bars"),
         ))
     grid_rows = []
     for config_id in GRID_IDS:
@@ -253,16 +256,24 @@ def _trading_sessions(start: date, end: date) -> tuple[date, ...]:
     return tuple(days)
 
 
-def _rank_and_cap(signals: Sequence[StrategySignal], cap: int) -> tuple[StrategySignal, ...]:
-    """Per signal session keep the `cap` best-ranked signals (setup A by lowest RSI(2), B by range bottom)."""
+def _rank_signals(signals: Sequence[StrategySignal]) -> tuple[StrategySignal, ...]:
+    """Every ELIGIBLE signal, grouped by signal session and ranked within it (setup A by lowest RSI(2),
+    B by range bottom, ties by symbol). Not capped: the engine, given this order, fills the free slots."""
     groups: dict[date, list[StrategySignal]] = {}
     for signal in signals:
         if signal.data_as_of is not None:
             groups.setdefault(signal.data_as_of.date(), []).append(signal)
-    kept: list[StrategySignal] = []
+    ranked: list[StrategySignal] = []
     for day in sorted(groups):
-        kept.extend(order_candidates(groups[day], cap))
-    return tuple(kept)
+        ranked.extend(order_candidates(groups[day], len(groups[day])))
+    return tuple(ranked)
+
+
+def _session_signal_counts(signals: Sequence[StrategySignal], cap: int) -> Counter:
+    """Per signal session, the strategy's entry rate for the random-entry baseline: its ranked signals,
+    at most `cap` (the most the strategy could enter in one session)."""
+    counts = Counter(s.data_as_of.date() for s in signals if s.data_as_of is not None)
+    return Counter({day: min(count, cap) for day, count in counts.items()})
 
 
 def _in_window(signals: Sequence[StrategySignal], start: date, end: date) -> tuple[StrategySignal, ...]:
@@ -291,7 +302,7 @@ def run_configuration(
             strategy=strategy, provider=provider, symbols=scan_symbols, start=start, end=end,
             history_start=warmup_start(start), screening_config=screening_config, benchmark_symbol=benchmark,
         )
-        signals = _rank_and_cap(_in_window(replay.signals, start, end), config.max_open_positions)
+        signals = _rank_signals(_in_window(replay.signals, start, end))
     traded = tuple(sorted({benchmark, *(s for s in scan_symbols if s in bars)}))
     engine_config = volatile_swing_backtest_configuration(
         config, start_date=start, end_date=end, symbols=traded, initial_cash=initial_cash,
@@ -302,6 +313,7 @@ def run_configuration(
         conn=conn, history_start=warmup_start(start),
         run_context={"snapshot_hash": snapshot_hash, "configuration": label,
                      "profile_hash": profile_hash(screening_config)},
+        preserve_signal_order=True,
     )
     return result, signals, engine_config
 
@@ -359,7 +371,7 @@ def run_volatile_swing_report(
     if benchmark not in bars:
         raise BacktestError(f"no bars for benchmark {benchmark}")
 
-    earnings, covered = earnings_inputs(load_earnings_csv(earnings_csv_path))
+    earnings, covered = load_earnings_dates(earnings_csv_path)
     stock_bars = {s: b for s, b in bars.items() if s != benchmark}
     universe = screen_universe(
         _trading_sessions(in_start, oos_end), stock_bars, asset_meta, **dict(universe_options or {}),
@@ -386,7 +398,7 @@ def run_volatile_swing_report(
         result, signals, engine_config = run_setup(frozen[setup], label, oos_start, oos_end)
         figures = summarize_backtest(result.backtest_result, result.metrics)
         figures["configuration"] = label
-        counts = Counter(s.data_as_of.date() for s in signals if s.data_as_of is not None)
+        counts = _session_signal_counts(signals, frozen[setup].max_open_positions)
         figures["random_entry"] = random_entry_baseline(
             universe, {s: bars[s] for s in engine_config.symbols if s in bars}, counts, runs=random_runs,
             seed=random_seed, config=engine_config, strategy_config=frozen[setup], setup=setup,

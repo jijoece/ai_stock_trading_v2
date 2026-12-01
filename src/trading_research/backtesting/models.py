@@ -133,8 +133,15 @@ class EntrySignal:
     strategy_signal_id: str | None = None
     # Opt-in close-based exit (volatile_swing). None => legacy behaviour, and the signal-set hash is unchanged.
     signal_exit: SignalExitRule | None = None
+    # Opt-in strategy rank among signals generated after the same session (lower fills first, volatile_swing).
+    # None => legacy signal-id order, and the signal-set hash is unchanged.
+    entry_priority: int | None = None
 
     def __post_init__(self) -> None:
+        if self.entry_priority is not None and (
+            isinstance(self.entry_priority, bool) or not isinstance(self.entry_priority, int) or self.entry_priority < 0
+        ):
+            raise BacktestError("entry signal entry_priority must be a non-negative integer")
         if self.limit_price <= 0 or self.quantity_hint <= 0:
             raise BacktestError("entry signal price and quantity must be positive")
         if self.quantity_hint != self.quantity_hint.to_integral_value():

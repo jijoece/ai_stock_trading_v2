@@ -67,6 +67,13 @@ _NON_COMMON_NAME = re.compile(
     re.IGNORECASE,
 )
 
+# SPACs (blank-check shells) trade near trust value and often keep an "active" listing after they
+# stop trading (BOWN last traded 2026-07-07), so they are not common stock for this strategy.
+_SPAC_NAME = re.compile(
+    r"\bacquisitions?\s+(?:corp|corporation|co|company|inc|limited|ltd)\b|\bblank\s+check\b",
+    re.IGNORECASE,
+)
+
 # An exchange ticker: 1-5 capitals, optionally a one- or two-letter class suffix (BRK.B).
 # Alpaca's inactive export also holds CUSIP-style placeholders (004ESC018, 016CVR029)
 # for escrow and CVR entries; the bars API rejects them, so they never enter the universe.
@@ -101,7 +108,7 @@ def asset_exclusions(meta: AssetMeta | None) -> tuple[str, ...]:
         reasons.append(REASON_EXCHANGE)
     if meta.status.strip().lower() not in ALLOWED_STATUSES:
         reasons.append(REASON_STATUS)
-    if _NON_COMMON_NAME.search(meta.name):
+    if _NON_COMMON_NAME.search(meta.name) or _SPAC_NAME.search(meta.name):
         reasons.append(REASON_NON_COMMON_NAME)
     return tuple(reasons)
 

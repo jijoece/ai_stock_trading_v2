@@ -19,8 +19,9 @@ engine option. The scanner is evaluated "as of" `context.now`: only the leading 
 read a bounded trailing window (the same Wilder ATR convention as the universe screen).
 
 Guards: the symbol must be in the T1 universe for the signal session; a symbol already held is
-skipped; an earnings date inside the holding window, or no earnings coverage for the symbol, blocks the
-entry. Sizing, slot capping and slot ordering are pure helpers. No broker, model or network import lives
+skipped; an earnings date inside the holding window, or no earnings coverage for the window (the symbol
+has no rows, or the window is not bracketed by two recorded reports at most `MAX_REPORT_GAP_DAYS` apart),
+blocks the entry. Sizing, slot capping and slot ordering are pure helpers. No broker, model or network import lives
 here, and nothing registers this strategy with the selector or paper bridge.
 """
 from __future__ import annotations
@@ -53,6 +54,10 @@ RANGE_SESSIONS = 20
 RANGE_STEADY_SESSIONS = 5
 RANGE_MAX_ATR_MULTIPLE = Decimal("3")
 _PRICE_QUANTUM = Decimal("0.0001")
+# Longest calendar gap between two consecutive recorded reports that still counts as continuous quarterly
+# coverage (fixed, not tuned). Quarterly reports land ~91 days apart (the committed CSV's largest gap is
+# 119 days); a missed quarter (~180 days) exceeds it and leaves the windows inside uncovered.
+MAX_REPORT_GAP_DAYS = 130
 
 REASON_SETUP_A = "setup:A"
 REASON_SETUP_B = "setup:B"
@@ -112,13 +117,40 @@ def derive_configuration_hash(config: VolatileSwingConfig) -> str:
 # ---- earnings guard ---------------------------------------------------------------------------
 
 def earnings_inputs(rows: Iterable[EarningsSurprise]) -> tuple[dict[str, tuple[date, ...]], frozenset[str]]:
-    """Scanner inputs from `load_earnings_csv` output: report dates per symbol, and the covered symbols.
+    """Scanner inputs from `load_earnings_csv` output: report dates per symbol, and the symbols with rows.
 
-    Coverage is per symbol: a symbol with no row in the CSV is not covered and is never assumed clear."""
+    A symbol with no row in the CSV is not covered and is never assumed clear. Having rows is necessary
+    but not sufficient: each holding window must also be bracketed by recorded reports
+    (`earnings_window_covered`), so dates outside or between the recorded reports are never read as
+    "no earnings"."""
     dates: dict[str, set[date]] = {}
     for row in rows:
         dates.setdefault(row.symbol, set()).add(row.report_date)
     return {symbol: tuple(sorted(found)) for symbol, found in dates.items()}, frozenset(dates)
+
+
+def _holding_window_end(session: date, maximum_holding_days: int) -> date:
+    return add_trading_days(session, maximum_holding_days + 1)
+
+
+def earnings_window_covered(session: date, earnings_dates: Iterable[date], maximum_holding_days: int) -> bool:
+    """True only when the recorded reports demonstrably cover the holding window.
+
+    The window (see `earnings_blocks_entry`) must lie strictly between two consecutive recorded reports
+    no more than `MAX_REPORT_GAP_DAYS` calendar days apart. A window before the first recorded report,
+    after the last one, or inside a longer gap (a missing quarter) is not covered: the CSV says nothing
+    about whether a report fell there. A window containing a recorded report is handled by
+    `earnings_blocks_entry`, which blocks it."""
+    end = _holding_window_end(session, maximum_holding_days)
+    recorded = sorted(set(earnings_dates))
+    before = [day for day in recorded if day < session]
+    after = [day for day in recorded if day > end]
+    if not before or not after:
+        return False
+    previous, following = before[-1], after[0]
+    if any(previous < day < following for day in recorded):
+        return False  # a recorded report inside the window: not "clear", whatever the gap
+    return (following - previous).days <= MAX_REPORT_GAP_DAYS
 
 
 def earnings_blocks_entry(session: date, earnings_dates: Iterable[date], maximum_holding_days: int) -> bool:
@@ -127,7 +159,7 @@ def earnings_blocks_entry(session: date, earnings_dates: Iterable[date], maximum
     The window runs from the signal session itself (a report after that close lands on the entry day)
     to `maximum_holding_days + 1` trading sessions later, inclusive (the session whose open can be the
     time-stop exit, so a report after the last held close is also caught)."""
-    end = add_trading_days(session, maximum_holding_days + 1)
+    end = _holding_window_end(session, maximum_holding_days)
     return any(session <= day <= end for day in earnings_dates)
 
 
@@ -270,9 +302,13 @@ class VolatileSwingStrategy:
         if symbol not in self._earnings_covered:
             return self._signal(symbol, context.now, StrategyStatus.NOT_ELIGIBLE, 0.0,
                                 (f"setup:{winner.setup}", REASON_EARNINGS_UNCOVERED), factors, data_as_of=data_as_of)
-        if earnings_blocks_entry(session, self._earnings.get(symbol, ()), cfg.maximum_holding_days):
+        reported = self._earnings.get(symbol, ())
+        if earnings_blocks_entry(session, reported, cfg.maximum_holding_days):
             return self._signal(symbol, context.now, StrategyStatus.NOT_ELIGIBLE, 0.0,
                                 (f"setup:{winner.setup}", REASON_EARNINGS_WINDOW), factors, data_as_of=data_as_of)
+        if not earnings_window_covered(session, reported, cfg.maximum_holding_days):
+            return self._signal(symbol, context.now, StrategyStatus.NOT_ELIGIBLE, 0.0,
+                                (f"setup:{winner.setup}", REASON_EARNINGS_UNCOVERED), factors, data_as_of=data_as_of)
 
         entry = close.quantize(_PRICE_QUANTUM)
         stop = (close - cfg.atr_stop_multiple * atr).quantize(_PRICE_QUANTUM)
