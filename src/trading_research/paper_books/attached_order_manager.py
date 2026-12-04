@@ -1297,6 +1297,23 @@ def _corrective_sell(conn, lease, runtime, *, plan: EntryPlan, uncovered: int, d
         uncovered = held - view.covered
         if uncovered <= 0:
             return [f"corrective SELL {latest['client_order_id']} ended; no shares left uncovered"]
+    # A SELL still in `pending_cancel` (typically a stop) does not cover but may yet fill, so no corrective SELL
+    # is placed beside it: the pass waits, as the exit path does, until the broker confirms it terminal.
+    view = _view(conn, runtime, book_id=book_id, plan=plan)
+    pending = [order for order in view.sells if order["broker_state"] in _LIVE - _WORKING]
+    if pending:
+        for order in pending:
+            lease.heartbeat_or_raise()
+            observed = runtime.get_order_with_legs(book_id, broker_order_id=order["broker_order_id"])
+            if observed is None or observed["broker_state"] not in _TERMINAL:
+                details["waiting_for_cancel"] = order["broker_order_id"]
+                return [f"corrective SELL deferred: {order['broker_order_id']} is still pending cancel"]
+        # Every pending cancel ended; re-read so shares a stop sold before its cancel are not sold again.
+        view = _view(conn, runtime, book_id=book_id, plan=plan)
+        held = min(view.held, _broker_position(runtime, book_id, plan.intent["symbol"]))
+        uncovered = min(uncovered, held - view.covered)
+        if uncovered <= 0:
+            return ["pending stop cancel ended; no shares left uncovered"]
     corrective = attempt(attempts + 1, uncovered)
     return [f"corrective SELL {corrective['client_order_id']}"]
 

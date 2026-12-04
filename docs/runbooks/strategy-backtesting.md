@@ -323,6 +323,10 @@ never assumed clear, so it takes no entries; that includes most delisted names, 
 filers (6-K, not 8-K) and ETFs. The index maps today's tickers, so a recycled ticker can
 carry another company's dates; each raw file records the SEC entity name for audit.
 `sweep` and `oos` accept this CSV or the intraday-gap CSV as `--earnings-csv`.
+The backtest is not point in time for earnings: a window counts as covered by the first
+report filed after it, which stands in for the scheduled date a live run reads from
+`--upcoming-earnings-csv` but was not necessarily announced by the signal session. The
+report states this in its caveats; treat eligibility and trade counts as optimistic.
 
 ```bash
 .venv/bin/python3 scripts/volatile_swing_earnings.py fetch --assets-csv data/alpaca-assets.csv

@@ -164,6 +164,24 @@ def test_exit_waits_for_a_pending_stop_cancel_across_passes(h):
     assert sell.quantity == 1
 
 
+def test_coverage_gap_waits_for_a_pending_stop_cancel_before_the_corrective_sell(h):
+    # The stop is going away (`pending_cancel`) so it no longer covers, but it may still fill: a corrective
+    # SELL placed beside it could sell the same share twice.
+    _filled(h)
+    h.gateway.cancel_settles_immediately = False
+    h.gateway.cancel_attached_order(h.leg().broker_order_id)
+    assert h.leg().state == "pending_cancel"
+    for _ in range(2):
+        (result,) = h.manage()["results"]
+        assert result["status"] == manager.STATUS_COVERAGE_GAP and result["uncovered"] == 1
+        assert result["waiting_for_cancel"] == h.leg().broker_order_id
+        assert h.orders("MARKET") == []                        # no SELL beside the pending stop
+    h.gateway.settle_pending_cancel(h.leg().broker_order_id)
+    h.manage()
+    (corrective,) = h.orders("MARKET")                         # only once the stop is confirmed cancelled
+    assert corrective.side == "SELL" and corrective.quantity == 1
+
+
 # ---- exit of a partly filled multi-share entry ------------------------------------------------------
 
 

@@ -34,7 +34,7 @@ from trading_research.backtesting.volatile_swing_baselines import (
 )
 from trading_research.backtesting.volatile_universe import AssetMeta, UniverseSessionResult
 from trading_research.strategies.config import StrategyConfigError, VolatileSwingConfig, DEFAULT_STRATEGY_CONFIG_PATH
-from trading_research.strategies.volatile_swing import volatile_swing_backtest_configuration
+from trading_research.strategies.volatile_swing import MAX_REPORT_GAP_DAYS, volatile_swing_backtest_configuration
 
 D = Decimal
 SRC = Path(__file__).resolve().parents[2] / "src" / "trading_research"
@@ -534,6 +534,17 @@ def test_report_json_and_markdown_are_deterministic_and_complete():
     assert "not financial advice" in markdown
     assert "SIGNAL_EXIT" in markdown and "STOP_GAP" in markdown
     assert "Survivorship coverage is thin." in parsed["caveats"]
+
+
+def test_report_discloses_that_the_historical_earnings_guard_is_not_point_in_time():
+    # PR 47 review: coverage comes from the first report filed after the window, a stand-in for the scheduled
+    # calendar that need not have been announced by the signal session. Every report must say so.
+    report = _report()
+    (caveat,) = [text for text in report["caveats"] if text.startswith("Earnings guard:")]
+    assert "filing dates standing in for the scheduled calendar" in caveat
+    assert f"at most {MAX_REPORT_GAP_DAYS} days" in caveat
+    assert "not necessarily announced by the signal session" in caveat
+    assert caveat in vr.render_markdown(report)
 
 
 # ---- runner entry (fixture data only) -----------------------------------------------------------

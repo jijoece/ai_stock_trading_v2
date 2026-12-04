@@ -18,6 +18,8 @@ unfilled limit leaves its slot to the next-ranked candidate.
 
 Known limitations, stated in the report caveats:
 * Random-entry baselines follow the exit conventions documented in `volatile_swing_baselines`.
+* The earnings guard reads filed report dates in place of the historical scheduled calendar
+  (`volatile_swing.earnings_window_covered`), so historical eligibility is not point in time.
 """
 from __future__ import annotations
 
@@ -37,6 +39,7 @@ from ..strategies.config import VolatileSwingConfig, load_volatile_swing_config
 from ..strategies.contracts import StrategySignal
 from ..strategies.earnings_dates import load_earnings_dates
 from ..strategies.volatile_swing import (
+    MAX_REPORT_GAP_DAYS,
     STRATEGY_ID,
     VolatileSwingStrategy,
     order_candidates,
@@ -96,6 +99,10 @@ BASE_CAVEATS = (
     "gate (no_stale_position_marks) and disqualifies a configuration from the in-sample winner selection.",
     "Random-entry baselines: setup B entries use a range exit level from their own prior 20-session range "
     "and fall back to stop/time exits when the close is already at or above it; earnings guards are not applied.",
+    "Earnings guard: report dates are actual SEC filing dates standing in for the scheduled calendar a live "
+    "run reads (`--upcoming-earnings-csv`). A historical window counts as covered by the first filed report "
+    f"after it (at most {MAX_REPORT_GAP_DAYS} days after the previous one), a date not necessarily announced "
+    "by the signal session, so eligibility and trade counts can exceed what a point-in-time calendar allows.",
     "The context baselines (mean_reversion, equal-weight universe) are reported but do not decide the gate.",
     "A single run is not evidence for changing activation_stage. The gate is evaluated by the operator.",
 )
