@@ -140,7 +140,12 @@ def earnings_window_covered(session: date, earnings_dates: Iterable[date], maxim
     no more than `MAX_REPORT_GAP_DAYS` calendar days apart. A window before the first recorded report,
     after the last one, or inside a longer gap (a missing quarter) is not covered: the CSV says nothing
     about whether a report fell there. A window containing a recorded report is handled by
-    `earnings_blocks_entry`, which blocks it."""
+    `earnings_blocks_entry`, which blocks it.
+
+    Point in time: the bracketing report after the window is at most `MAX_REPORT_GAP_DAYS` after the
+    last report before the decision, so a filing far in the future never establishes coverage. The
+    dates are actual (filed) report dates standing in for the scheduled calendar a live process
+    reads, so historical results carry that approximation."""
     end = _holding_window_end(session, maximum_holding_days)
     recorded = sorted(set(earnings_dates))
     before = [day for day in recorded if day < session]

@@ -393,6 +393,31 @@ def test_window_coverage_boundaries():
     assert not earnings_window_covered(session, (), 5)
 
 
+def test_a_report_years_after_the_decision_never_establishes_coverage():
+    """Review finding P2 (fix round 2): coverage reads the next recorded report
+    after the window, but only within MAX_REPORT_GAP_DAYS of the last report
+    before the decision. A filing years later cannot bracket a past session,
+    even when an earlier report exists."""
+    session = date(2019, 6, 3)
+    before = session - timedelta(days=20)
+    for years in (1, 2, 5):
+        later = session + timedelta(days=365 * years)
+        assert not earnings_window_covered(session, (before, later), 5)
+        assert not earnings_window_covered(session, (before - timedelta(days=90), before, later), 5)
+    # Whenever coverage holds, its bracketing report lies within one report gap of the decision.
+    reports = tuple(date(2018, 1, 1) + timedelta(days=step) for step in range(0, 2000, 91)) + (date(2025, 1, 2),)
+    covered = 0
+    for offset in range(0, 2600, 3):
+        day = date(2018, 1, 2) + timedelta(days=offset)
+        if earnings_window_covered(day, reports, 5):
+            covered += 1
+            following = min(r for r in reports if r > add_trading_days(day, 6))
+            assert (following - day).days <= MAX_REPORT_GAP_DAYS
+    assert covered > 100  # the property is exercised, not vacuous
+    # The 2025 filing never brackets a session after the regular cadence ends (late 2023).
+    assert not earnings_window_covered(date(2024, 3, 1), reports, 5)
+
+
 def test_stale_data_and_failed_gates_fail_closed():
     bars = _bars(_a_closes([96.0, 91.0]))
     strategy = _strategy(bars, _config(**A_ONLY))

@@ -779,28 +779,50 @@ def _read_view(conn, runtime, *, book_id: str, plan: EntryPlan) -> EntryView:
     if tree is None:
         raise eb.ExternalPaperError("ORDER_MISSING_AT_BROKER", "tracked attached entry was not found at the broker")
     view = EntryView(plan=plan, tree=tree)
-    for leg in tree["legs"]:
-        if leg["side"] == "SELL":
-            view.sells.append(leg)
-            if leg["broker_state"] in _WORKING:
-                view.stops.append(leg)
+    seen: set[str] = set()
+
+    def add_stop_chain(order: dict | None) -> list[dict]:
+        # A GTC-age refresh (`_client_id(book, "s", ...)`) is a new broker order
+        # that is never written to the local event log, and a broker need not
+        # nest a leg's replacement under the parent. Every stop is therefore
+        # followed through `replaced_by` (bounded); each broker order is
+        # counted once whether it is reached as a leg or through the chain.
+        # Returns the orders reached only through the chain.
+        reached: list[dict] = []
+        for _ in range(10):
+            if order is None or order["broker_order_id"] in seen:
+                break
+            seen.add(order["broker_order_id"])
+            view.sells.append(order)
+            reached.append(order)
+            if order["broker_state"] in _WORKING:
+                view.stops.append(order)
+            if order["broker_state"] != "replaced" or not order["replaced_by"]:
+                break
+            order = runtime.get_order_with_legs(book_id, broker_order_id=order["replaced_by"])
+        return reached[1:]
+
+    legs = [leg for leg in tree["legs"] if leg["side"] == "SELL"]
+    seen.update(leg["broker_order_id"] for leg in legs)
+    unnested: list[dict] = []
+    for leg in legs:
+        seen.discard(leg["broker_order_id"])
+        unnested.extend(add_stop_chain(leg))
+    if unnested:
+        # Present a leg's replacement as a leg of its parent, as a nesting
+        # broker does, so the tree check and orphan sweep see the live stop.
+        view.tree = {**tree, "legs": [*tree["legs"], *unnested]}
     intent_id = plan.intent["paper_order_intent_id"]
     for kind in ("r", "c", "x"):
         for client_order_id in _child_ids(conn, book_id, intent_id, kind):
             order = runtime.get_order_with_legs(book_id, client_order_id=client_order_id)
             current = eb._current_event(conn, book_id, client_order_id)
             if order is not None:
-                view.sells.append(order)
                 if kind == "r":
-                    # A refreshed stop is a new broker order: follow replaced_by (bounded).
-                    for _ in range(10):
-                        if order is None or order["broker_state"] != "replaced" or not order["replaced_by"]:
-                            break
-                        order = runtime.get_order_with_legs(book_id, broker_order_id=order["replaced_by"])
-                        if order is not None:
-                            view.sells.append(order)
-                    if order is not None and order["broker_state"] in _WORKING:
-                        view.stops.append(order)
+                    add_stop_chain(order)
+                elif order["broker_order_id"] not in seen:
+                    seen.add(order["broker_order_id"])
+                    view.sells.append(order)
             if kind == "x" and current is not None:
                 view.exit_orders.append((client_order_id, order, current))
     return view

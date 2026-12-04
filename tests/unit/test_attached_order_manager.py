@@ -580,6 +580,59 @@ def test_stop_is_refreshed_at_the_same_level_before_the_gtc_age_limit(h):
     assert again["covered"] == 1
 
 
+def test_gtc_replacement_not_nested_under_the_parent_stays_tracked(h, monkeypatch):
+    """A broker need not list a leg's replacement under the parent's legs; the
+    manager must reach it through `replaced_by` for coverage, fills and
+    reconciliation."""
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
+    parent, old = h.parent(), h.leg()
+    original_replace = h.gateway.replace_stop_order
+
+    def unnested_replace(request):
+        result = original_replace(request)
+        if result.replacement.broker_order_id in parent.leg_ids:
+            parent.leg_ids.remove(result.replacement.broker_order_id)
+        return result
+
+    monkeypatch.setattr(h.gateway, "replace_stop_order", unnested_replace)
+    h.clock.now = PRE_OPEN + timedelta(days=76)
+    (result,) = h.manage()["results"]
+    assert result["status"] == "OK" and old.state == "replaced"
+    replacement = h.gateway._attached[old.replaced_by]
+    assert replacement.client_order_id.startswith(f"vsa-{BOOK.lower()}-s-")
+    assert parent.leg_ids == [old.broker_order_id]
+    # The deterministic gateway stamps orders from its own epoch, so each pass
+    # refreshes again: the chain grows by one unnested hop per pass.
+    (again,) = h.manage()["results"]
+    assert (again["status"], again["held"], again["covered"]) == ("OK", 1, 1)
+    assert not h.blocked()
+    report = manager.reconcile_attached_orders(h.conn, **h.kwargs())
+    assert report["consistent"] is True and report["scopes"][0]["covered"] == 1
+    live = replacement
+    while live.replaced_by:
+        live = h.gateway._attached[live.replaced_by]
+    assert live is not replacement and live.state == "new" and parent.leg_ids == [old.broker_order_id]
+    # The replacement's fill is recorded and closes the position.
+    h.gateway.trigger_stop(live.broker_order_id, price="45.00")
+    (after,) = h.manage()["results"]
+    assert (after["status"], after["held"], after["covered"]) == ("OK", 0, 0)
+    fills = repo.list_external_broker_fills(h.conn, BOOK, live.client_order_id)
+    assert [(f["broker_order_id"], f["side"], int(f["quantity"])) for f in fills] == [(live.broker_order_id, "SELL", 1)]
+    assert manager.reconcile_attached_orders(h.conn, **h.kwargs())["consistent"] is True
+
+
+def test_nested_gtc_replacement_is_counted_once(h):
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
+    h.clock.now = PRE_OPEN + timedelta(days=76)
+    h.manage()
+    assert [h.gateway._attached[i].state for i in h.parent().leg_ids] == ["replaced", "new"]
+    (again,) = h.manage()["results"]
+    assert (again["status"], again["held"], again["covered"]) == ("OK", 1, 1)
+    assert manager.reconcile_attached_orders(h.conn, **h.kwargs())["consistent"] is True
+
+
 # ---- exits ------------------------------------------------------------------------------------------
 
 
