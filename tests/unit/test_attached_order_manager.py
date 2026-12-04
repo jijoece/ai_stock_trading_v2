@@ -508,6 +508,83 @@ def test_uncovered_partial_fill_gets_one_corrective_sell_and_halts_entries(tmp_p
     assert not h.blocked()
 
 
+def _coverage_gap(tmp_path, monkeypatch, *, filled: int = 2) -> Harness:
+    h = Harness(tmp_path, monkeypatch, one_share=False, policy="HELD_UNTIL_COMPLETE")
+    seed_intent(h.conn)
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=filled, price="50.00")
+    h.clock.now = IN_SESSION
+    return h
+
+
+def _sells(h):
+    return [o for o in h.orders("MARKET") if o.side == "SELL"]
+
+
+@pytest.mark.parametrize("rejection", ["at_submission", "after_acceptance"])
+def test_rejected_corrective_sell_is_retried_under_a_new_id(tmp_path, monkeypatch, rejection):
+    h = _coverage_gap(tmp_path, monkeypatch)
+    if rejection == "at_submission":
+        h.gateway.inject_fault("submit_exit", "reject")
+    (result,) = h.manage()["results"]
+    if rejection == "after_acceptance":
+        (first,) = _sells(h)
+        h.gateway.reject_attached(first.broker_order_id)
+    assert result["status"] == manager.STATUS_COVERAGE_GAP
+    (result,) = h.manage()["results"]
+    working = [o for o in _sells(h) if o.state not in ("rejected",)]
+    assert len(working) == 1 and working[0].quantity == 2
+    first_id = result["actions"][-1].split()[-1]
+    h.manage()  # the working retry is only looked up
+    assert len([o for o in _sells(h) if o.state != "rejected"]) == 1
+    assert result["status"] == manager.STATUS_COVERAGE_GAP and first_id == working[0].client_order_id
+    h.gateway.fill_attached(working[0].broker_order_id, quantity=2, price="49.00")
+    (result,) = h.manage()["results"]
+    assert (result["status"], result["held"]) == ("OK", 0)
+
+
+def test_partly_filled_corrective_that_expires_is_followed_by_one_for_the_rest(tmp_path, monkeypatch):
+    h = _coverage_gap(tmp_path, monkeypatch)
+    h.manage()
+    (first,) = _sells(h)
+    h.gateway.fill_attached(first.broker_order_id, quantity=1, price="49.00")
+    (result,) = h.manage()["results"]
+    assert len(_sells(h)) == 1 and result["uncovered"] == 1  # still working: never a second SELL beside it
+    h.gateway.close_session()
+    assert first.state == "expired"
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    (result,) = h.manage()["results"]
+    assert result["status"] == manager.STATUS_COVERAGE_GAP and result["uncovered"] == 1
+    second = [o for o in _sells(h) if o.broker_order_id != first.broker_order_id]
+    assert len(second) == 1 and second[0].quantity == 1  # only the residual quantity
+    h.gateway.fill_attached(second[0].broker_order_id, quantity=1, price="48.00")
+    (result,) = h.manage()["results"]
+    assert (result["status"], result["held"]) == ("OK", 0)
+    assert h.gateway._position_quantity("VOLA") == 0
+
+
+def test_corrective_attempts_are_bounded(tmp_path, monkeypatch):
+    h = _coverage_gap(tmp_path, monkeypatch)
+    for _ in range(manager._MAX_CORRECTIVE_ATTEMPTS + 2):
+        h.gateway.inject_fault("submit_exit", "reject")
+        (result,) = h.manage()["results"]
+    submitted = [cid for op, cid in h.gateway.attached_calls if op == "submit_exit"]
+    assert len(submitted) == len(set(submitted)) == manager._MAX_CORRECTIVE_ATTEMPTS
+    assert result["status"] == manager.STATUS_COVERAGE_GAP
+    assert result["corrective_attempts_exhausted"] == manager._MAX_CORRECTIVE_ATTEMPTS
+    assert h.blocked()
+
+
+def test_corrective_with_an_unknown_outcome_is_looked_up_never_replaced(tmp_path, monkeypatch):
+    h = _coverage_gap(tmp_path, monkeypatch)
+    h.gateway.inject_fault("submit_exit", "timeout_before")
+    h.manage()
+    h.manage()
+    h.manage()
+    submitted = [cid for op, cid in h.gateway.attached_calls if op == "submit_exit"]
+    assert len(set(submitted)) == 1
+
+
 def test_coverage_gap_outside_the_session_defers_the_corrective_sell(tmp_path, monkeypatch):
     h = Harness(tmp_path, monkeypatch, one_share=False, policy="HELD_UNTIL_COMPLETE")
     seed_intent(h.conn)

@@ -35,9 +35,11 @@ What it does
   reconciliation is active.
 * **Management** (`manage_attached_orders`): per tracked entry, refresh the
   broker tree, cancel an entry not filled by the end of its validity window,
-  check stop coverage after every fill (uncovered shares -> one corrective
-  SELL of at most the uncovered quantity, regular session only, and new
-  entries halt until reconciliation passes), keep an exit in progress moving,
+  check stop coverage after every fill (uncovered shares -> one working
+  corrective SELL at a time of at most the uncovered quantity, regular
+  session only; an ended attempt that left shares uncovered is followed by a
+  new one, at most `_MAX_CORRECTIVE_ATTEMPTS`, and new entries halt until
+  reconciliation passes), keep an exit in progress moving,
   and re-place a resting stop before the broker's GTC age limit (at the same
   level; a replacement never loosens).
 * **Exits** (`request_attached_exit`, A4 option 2): cancel the stop, confirm
@@ -152,6 +154,7 @@ _STATE_FROM_BROKER = {
     "stopped": eb.STATE_CANCELLED, "suspended": eb.STATE_CANCELLED,
 }
 _DEFINITIVE_REJECT = "BROKER_REJECTED"
+_MAX_CORRECTIVE_ATTEMPTS = 3  # corrective SELLs per entry before the coverage gap waits for the operator
 
 
 class AttachedOrderRuntime(Protocol):
@@ -1217,12 +1220,8 @@ def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, n
         _critical(conn, config=config, book_id=book_id, intent=plan.intent, scope=plan.client_order_id,
                   fingerprint=fingerprint, status=STATUS_COVERAGE_GAP, details=details, now=now, lease=lease)
         if _in_regular_session(now):
-            # One corrective SELL per incident (deterministic id), at most the uncovered quantity.
-            corrective = _child_order(conn, lease, runtime, plan=plan, kind="c", ordinal=1, quantity=uncovered,
-                                      order_type="MARKET", time_in_force="DAY", stop_price=None,
-                                      fingerprint=fingerprint, config=config, now=now, operator=operator,
-                                      reason="corrective SELL of uncovered shares (ADR 0010 A5)")
-            actions.append(f"corrective SELL {corrective['client_order_id']}")
+            actions.extend(_corrective_sell(conn, lease, runtime, plan=plan, uncovered=uncovered, details=details,
+                                            fingerprint=fingerprint, config=config, now=now, operator=operator))
         else:
             actions.append("coverage gap outside the regular session: corrective SELL deferred")
         return {"client_order_id": plan.client_order_id, "status": STATUS_COVERAGE_GAP, "actions": actions, **details}
@@ -1238,6 +1237,42 @@ def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, n
             actions.append(f"stop {stop['broker_order_id']} refreshed before the GTC age limit")
     return {"client_order_id": plan.client_order_id, "status": "OK", "held": held, "covered": view.covered,
             "actions": actions}
+
+
+def _corrective_sell(conn, lease, runtime, *, plan: EntryPlan, uncovered: int, details: dict, fingerprint, config,
+                     now, operator) -> list[str]:
+    """At most one corrective SELL working at a time, never more than the uncovered quantity.
+
+    Each attempt has its own deterministic id (ordinal 1, 2, ...). The latest attempt is looked up first and
+    is never resubmitted. Only once the broker shows it ended (rejected, or expired/cancelled after a partial
+    fill) does the next ordinal go out, sized from a fresh re-read so the ended attempt's final fills count.
+    An attempt whose outcome is unknown is not terminal, so it blocks a new one. Attempts are bounded; past
+    the bound the coverage-gap incident stays open for the operator."""
+    book_id = plan.intent["book_id"]
+    intent_id = plan.intent["paper_order_intent_id"]
+
+    def attempt(ordinal: int, quantity: int) -> dict:
+        return _child_order(conn, lease, runtime, plan=plan, kind="c", ordinal=ordinal, quantity=quantity,
+                            order_type="MARKET", time_in_force="DAY", stop_price=None, fingerprint=fingerprint,
+                            config=config, now=now, operator=operator,
+                            reason="corrective SELL of uncovered shares (ADR 0010 A5)")
+
+    attempts = len(_child_ids(conn, book_id, intent_id, "c"))
+    if attempts:
+        latest = attempt(attempts, uncovered)  # an existing attempt is only looked up, never resubmitted
+        current = eb._current_event(conn, book_id, latest["client_order_id"])
+        if current is None or current["new_state"] not in eb.TERMINAL_STATES:
+            return [f"corrective SELL {latest['client_order_id']}"]
+        if attempts >= _MAX_CORRECTIVE_ATTEMPTS:
+            details["corrective_attempts_exhausted"] = attempts
+            return [f"corrective SELL attempts exhausted ({attempts}); operator action required"]
+        view = _view(conn, runtime, book_id=book_id, plan=plan)
+        held = min(view.held, _broker_position(runtime, book_id, plan.intent["symbol"]))
+        uncovered = held - view.covered
+        if uncovered <= 0:
+            return [f"corrective SELL {latest['client_order_id']} ended; no shares left uncovered"]
+    corrective = attempt(attempts + 1, uncovered)
+    return [f"corrective SELL {corrective['client_order_id']}"]
 
 
 def manage_attached_orders(
