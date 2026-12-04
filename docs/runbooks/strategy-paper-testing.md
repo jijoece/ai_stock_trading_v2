@@ -586,7 +586,9 @@ option 2) and the reconciliation pass.
 
 Run the read-only soak report whenever you review the soak. It reads the book's database
 read-only and the daily-bar snapshots already on disk for session opens (pass every
-snapshot covering a fill session); no network, broker or credentials.
+snapshot covering a fill session); no network, broker or credentials. The snapshots must
+be unadjusted (`raw`): split- or dividend-adjusted opens are rescaled by later corporate
+actions and are refused.
 
 ```bash
 python scripts/volatile_swing_soak_report.py --db data/volatile-swing-paper.sqlite3 \
@@ -597,10 +599,12 @@ python scripts/volatile_swing_soak_report.py --db data/volatile-swing-paper.sqli
 It reports the calendar span, closed round trips, each fill's slippage against the price
 the backtest would have used (entry: the limit, or a lower open; stop: the stop, or the
 open when it gapped below; signal and time exits: the session open), and expectancy. D19
-passes (exit status 0) only when all four hold: at least 3 calendar months from the first
+passes (exit status 0) only when all five hold: at least 3 calendar months from the first
 entry fill to the last fill, at least 30 closed round trips, mean slippage within 10 bps
-for entries and exits and within 20 bps (2x) for stops with every fill priced, and
-expectancy of at least $0 per round trip. Exit status 1 is a D19 fail and 2 an input error.
+for entries and exits and within 20 bps (2x) for stops with every fill priced,
+expectancy of at least $0 per round trip, and no `FILL_TIME_UNRECOVERABLE` fill (a broker
+fill the manager could not date is missing from the fills table, so trips and P&L are
+incomplete; resolving the alert does not restore it). Exit status 1 is a D19 fail and 2 an input error.
 Corrective sells are listed but not measured. A pass is evidence about paper execution and
 costs only, not about an edge; record it in the plan and stop or continue the soak by a
 reviewed change.

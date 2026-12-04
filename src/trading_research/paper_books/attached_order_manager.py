@@ -145,6 +145,9 @@ _WORKING = frozenset({
     "new", "accepted", "pending_new", "accepted_for_bidding", "partially_filled", "pending_replace", "calculated",
 })
 _TERMINAL = frozenset({"filled", "canceled", "expired", "rejected", "replaced", "done_for_day", "stopped", "suspended"})
+# Still able to fill: a `pending_cancel` order does not cover (it is going away) but may yet execute, so nothing
+# that competes for the same shares is placed beside it until the broker confirms it terminal.
+_LIVE = _WORKING | {"pending_cancel"}
 _STATE_FROM_BROKER = {
     "new": eb.STATE_SUBMITTED, "accepted": eb.STATE_SUBMITTED, "pending_new": eb.STATE_SUBMITTED,
     "accepted_for_bidding": eb.STATE_SUBMITTED, "calculated": eb.STATE_SUBMITTED, "held": eb.STATE_SUBMITTED,
@@ -982,8 +985,11 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
             if observed["broker_state"] not in _TERMINAL:
                 return {"exit": "WAITING_FOR_ENTRY_CANCEL", "entry_state": observed["broker_state"]}
             view = _view(conn, runtime, book_id=book_id, plan=view.plan)
-        # Then take the stop down.
-        for stop in list(view.stops):
+        # Then take the stop down. A stop already in `pending_cancel` (from an earlier pass) is not in
+        # `view.stops` but can still fill, so it must be confirmed terminal too before the SELL.
+        live_stops = [order for order in view.sells
+                      if order["order_type"] == "STOP" and order["broker_state"] in _LIVE]
+        for stop in live_stops:
             observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=stop, fingerprint=fingerprint)
             if observed["broker_state"] != "canceled":
                 if observed["broker_state"] == "filled":
@@ -1027,16 +1033,12 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
             return _exit_outcome_unknown(conn, lease, view, client_order_id=client_order_id,
                                          fingerprint=fingerprint, config=config, now=now,
                                          why="exit SELL is not visible at the broker yet")
-        # Close the attempt so later passes do not repeat this; a SELL that surfaces afterwards is a mismatch
-        # that reconciliation reports.
-        marker = {"book_id": book_id, "paper_order_intent_id": exit_event["paper_order_intent_id"],
-                  "quantity": exit_event["quantity"], "limit_price": exit_event["limit_price"],
-                  "_external_config_hash": config.config_hash}
-        _record_state(conn, lease, event_intent=marker, client_order_id=client_order_id,
-                      payload_hash=exit_event["payload_hash"], fingerprint=fingerprint, new_state=eb.STATE_CANCELLED,
-                      reason="exit SELL not found at the broker past the exit window", now=now, operator=operator)
+        # `_exit_failed` re-reads the broker and closes the attempt only once that SELL is still absent (or has
+        # surfaced and been confirmed terminal); a SELL that surfaces with its cancel unconfirmed keeps the
+        # attempt open, so later passes keep waiting on it instead of selling beside it.
         return _exit_failed(conn, lease, runtime, view, fingerprint=fingerprint, config=config, now=now,
-                            operator=operator, why="exit SELL still not visible at the broker after the exit window")
+                            operator=operator, why="exit SELL still not visible at the broker after the exit window",
+                            close_if_absent=(client_order_id, exit_event))
     _observe_child(conn, lease, plan=view.plan, client_order_id=client_order_id, order=exit_order,
                    fingerprint=fingerprint, config=config, now=now, operator=operator)
     state = exit_order["broker_state"]
@@ -1089,12 +1091,16 @@ def _exit_outcome_unknown(conn, lease, view: EntryView, *, client_order_id: str,
     return {"exit": "EXIT_OUTCOME_UNKNOWN", **details}
 
 
-def _exit_failed(conn, lease, runtime, view: EntryView, *, fingerprint, config, now, operator, why: str) -> dict:
+def _exit_failed(conn, lease, runtime, view: EntryView, *, fingerprint, config, now, operator, why: str,
+                 close_if_absent: tuple[str, dict] | None = None) -> dict:
+    """Restore protection after an exit that did not complete. `close_if_absent` names an exit attempt whose
+    SELL was never seen at the broker: it is closed locally only after the re-read below still does not show
+    it, or shows it terminal (its own state is then recorded from the broker)."""
     book_id = view.plan.intent["book_id"]
     view = _view(conn, runtime, book_id=book_id, plan=view.plan)
     # Never restore a stop beside an exit SELL that is still working: cancel and confirm it first.
     for exit_client_id, exit_order, _event in view.exit_orders:
-        if exit_order is None or exit_order["broker_state"] not in _WORKING:
+        if exit_order is None or exit_order["broker_state"] not in _LIVE:
             continue
         observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=exit_order,
                                        fingerprint=fingerprint)
@@ -1103,6 +1109,23 @@ def _exit_failed(conn, lease, runtime, view: EntryView, *, fingerprint, config, 
         if observed["broker_state"] not in _TERMINAL:
             return {"exit": "WAITING_FOR_EXIT_CANCEL", "exit_client_order_id": exit_client_id}
         view = _view(conn, runtime, book_id=book_id, plan=view.plan)
+    if close_if_absent is not None:
+        absent_id, absent_event = close_if_absent
+        surfaced = next((order for cid, order, _ in view.exit_orders if cid == absent_id), None)
+        if surfaced is None:
+            marker = {"book_id": book_id, "paper_order_intent_id": absent_event["paper_order_intent_id"],
+                      "quantity": absent_event["quantity"], "limit_price": absent_event["limit_price"],
+                      "_external_config_hash": config.config_hash}
+            _record_state(conn, lease, event_intent=marker, client_order_id=absent_id,
+                          payload_hash=absent_event["payload_hash"], fingerprint=fingerprint,
+                          new_state=eb.STATE_CANCELLED, now=now, operator=operator,
+                          reason="exit SELL not found at the broker past the exit window")
+        else:
+            # It surfaced already terminal (the loop above only handles live ones): record what the broker shows.
+            _observe_child(conn, lease, plan=view.plan, client_order_id=absent_id, order=surfaced,
+                           fingerprint=fingerprint, config=config, now=now, operator=operator)
+            if surfaced["broker_state"] == "filled":
+                return {"exit": "FILLED", "client_order_id": absent_id}
     held = min(view.held, _broker_position(runtime, book_id, view.plan.intent["symbol"]))
     uncovered = held - view.covered
     restop = None

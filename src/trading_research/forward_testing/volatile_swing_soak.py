@@ -26,7 +26,8 @@ D19 passes only when all hold: at least 3 calendar months from the first
 entry fill to the last fill; at least 30 closed round trips; the mean
 adverse slippage of normal fills within `slippage_bps` and of stop fills
 within the stop allowance, with every measured fill referenced; and the
-mean closed round-trip P&L (expectancy) not below zero. Research and
+mean closed round-trip P&L (expectancy) not below zero; and no broker
+fill left unrecorded because its time could not be recovered. Research and
 paper-trading tooling only; not financial advice.
 """
 from __future__ import annotations
@@ -42,7 +43,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from ..paper_books.attached_order_manager import broker_stop_price
+from ..paper_books.attached_order_manager import STATUS_FILL_TIME_UNRECOVERABLE, broker_stop_price
 from ..storage.strategy_bridge_repositories import get_strategy_link
 
 REPORT_SCHEMA = "volatile-swing-d19-soak-report.v1"
@@ -198,11 +199,33 @@ def build_soak_report(
             "pnl_usd": str((proceeds - cost).quantize(Decimal("0.01"))) if closed else None,
             "return_fraction": _text((proceeds - cost) / cost, "0.000001") if closed and cost > 0 else None,
         })
-    return _evaluate(book_id, assumptions, fills_out, trips, generated_at or datetime.now(timezone.utc))
+    return _evaluate(book_id, assumptions, fills_out, trips, generated_at or datetime.now(timezone.utc),
+                     unrecoverable=_unrecoverable_fills(conn, book_id))
+
+
+def _unrecoverable_fills(conn: sqlite3.Connection, book_id: str) -> list[dict]:
+    """Broker fill increments the manager could not date and so never recorded
+    (`FILL_TIME_UNRECOVERABLE`). The fills table is incomplete while any exist,
+    so no trip, P&L or slippage figure can be certified from it; resolving the
+    alert does not add the missing fill."""
+    rows = conn.execute(
+        "SELECT client_order_id, details_json, created_at FROM paper_external_reconciliations "
+        "WHERE book_id = ? AND status = ? ORDER BY created_at",
+        (book_id, STATUS_FILL_TIME_UNRECOVERABLE),
+    ).fetchall()
+    # Every management pass re-records the same increment: count each broker order once.
+    seen: dict[str, dict] = {}
+    for row in rows:
+        details = json.loads(row["details_json"])
+        for item in details.get("orders") or [{}]:
+            key = str(item.get("broker_order_id") or row["client_order_id"])
+            seen.setdefault(key, {"scope": row["client_order_id"], "first_seen": row["created_at"], **item})
+    return list(seen.values())
 
 
 def _evaluate(book_id: str, assumptions: SoakAssumptions, fills: list[dict], trips: list[dict],
-              generated_at: datetime) -> dict:
+              generated_at: datetime, *, unrecoverable: list[dict] | None = None) -> dict:
+    unrecoverable = unrecoverable or []
     closed = [trip for trip in trips if trip["closed"]]
     pnls = [Decimal(trip["pnl_usd"]) for trip in closed]
     expectancy = _mean(pnls)
@@ -246,6 +269,10 @@ def _evaluate(book_id: str, assumptions: SoakAssumptions, fills: list[dict], tri
          "passed": not slippage_reasons, "reasons": slippage_reasons},
         {"name": "expectancy", "threshold": ">= 0 USD per closed round trip",
          "value": _text(expectancy), "passed": expectancy is not None and expectancy >= 0},
+        {"name": "fill_evidence_complete", "threshold": "no broker fill left unrecorded (FILL_TIME_UNRECOVERABLE)",
+         "value": {"unrecoverable_fills": len(unrecoverable)}, "passed": not unrecoverable,
+         "reasons": [f"{len(unrecoverable)} broker fill increment(s) could not be dated and are missing from the "
+                     "fills table; trips and P&L are incomplete"] if unrecoverable else []},
     ]
     return {
         "schema": REPORT_SCHEMA, "book_id": book_id, "strategy_id": "volatile_swing",
@@ -263,13 +290,14 @@ def _evaluate(book_id: str, assumptions: SoakAssumptions, fills: list[dict], tri
 
 def opens_from_snapshot(path: Path) -> dict[tuple[str, date], Decimal]:
     """Session opens from a daily-bar snapshot already on disk (no fetch).
-    Dividend-adjusted (`all`) snapshots are refused: their prices are not the
-    prices paper orders filled at."""
+    Only unadjusted (`raw`) snapshots are accepted: split- or dividend-adjusted
+    opens are rescaled by events after the fill, so they are not the prices
+    paper orders filled at and are compared against."""
     from ..backtesting.alpaca_history import read_snapshot
 
     snapshot = read_snapshot(path)
-    if snapshot.adjustment == "all":
-        raise ValueError("a dividend-adjusted snapshot cannot price paper fills; use raw or split bars")
+    if snapshot.adjustment != "raw":
+        raise ValueError(f"a {snapshot.adjustment!r}-adjusted snapshot cannot price paper fills; use raw bars")
     return {(symbol, bar.session_date): bar.open
             for symbol, bars in snapshot.bars_by_symbol.items() for bar in bars}
 

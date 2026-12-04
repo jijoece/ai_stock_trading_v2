@@ -142,7 +142,7 @@ def test_d19_passes_with_three_months_thirty_trips_slippage_inside_and_non_negat
     opens = seed_round_trips(conn, 31, start=date(2027, 1, 4), exit_price="10.20", exit_fill_price="10.19")
     report = soak.build_soak_report(conn, book_id=BOOK, opens=opens)
     assert report["round_trips"]["closed"] == 31
-    assert [item["passed"] for item in report["criteria"]] == [True, True, True, True]
+    assert [item["passed"] for item in report["criteria"]] == [True, True, True, True, True]
     assert criterion(report, "slippage_within_assumption")["value"]["entry_exit_mean_bps"] == "4.90"
     assert report["d19"] == "PASS"
     json.dumps(report)  # serialisable
@@ -184,6 +184,42 @@ def test_d19_needs_three_calendar_months(tmp_path):
     report = soak.build_soak_report(conn, book_id=BOOK, opens=opens)
     assert criterion(report, "calendar_span")["passed"] is False
     assert report["d19"] == "FAIL"
+
+
+def test_d19_fails_while_any_broker_fill_could_not_be_recorded(tmp_path):
+    conn = connect(tmp_path / "soak.sqlite3")
+    opens = seed_round_trips(conn, 31, start=date(2027, 1, 4), exit_price="10.20", exit_fill_price="10.19")
+    assert soak.build_soak_report(conn, book_id=BOOK, opens=opens)["d19"] == "PASS"
+    details = {"orders": [{"broker_order_id": "b-lost", "client_order_id": "vsa-baseline-e-lost",
+                           "broker_state": "canceled", "unrecorded_quantity": "1"}]}
+    for stamp in ("2027-05-01T15:00:00+00:00", "2027-05-02T15:00:00+00:00"):   # re-recorded on every pass
+        conn.execute(
+            "INSERT INTO paper_external_reconciliations VALUES (?, ?, NULL, 'vsa-baseline-e-lost', 'acct_x', ?, ?, ?, "
+            "1, ?, 'p', 'c')",
+            (f"rec-{stamp}", BOOK, manager.STATUS_FILL_TIME_UNRECOVERABLE,
+             json.dumps([manager.STATUS_FILL_TIME_UNRECOVERABLE]), json.dumps(details), stamp),
+        )
+    conn.commit()
+    report = soak.build_soak_report(conn, book_id=BOOK, opens=opens)
+    evidence = criterion(report, "fill_evidence_complete")
+    assert evidence["passed"] is False and evidence["value"] == {"unrecoverable_fills": 1}
+    assert report["d19"] == "FAIL"
+
+
+@pytest.mark.parametrize("adjustment, accepted", [("raw", True), ("split", False), ("all", False)])
+def test_only_unadjusted_snapshots_price_paper_fills(monkeypatch, tmp_path, adjustment, accepted):
+    from types import SimpleNamespace
+
+    from trading_research.backtesting import alpaca_history
+
+    bar = SimpleNamespace(session_date=date(2027, 3, 3), open=Decimal("10.00"))
+    fake = SimpleNamespace(adjustment=adjustment, bars_by_symbol={"AAA": (bar,)})
+    monkeypatch.setattr(alpaca_history, "read_snapshot", lambda path: fake)
+    if accepted:
+        assert soak.opens_from_snapshot(tmp_path / "s.json") == {("AAA", date(2027, 3, 3)): Decimal("10.00")}
+    else:
+        with pytest.raises(ValueError, match="use raw bars"):
+            soak.opens_from_snapshot(tmp_path / "s.json")
 
 
 def test_add_months_clamps_month_ends():

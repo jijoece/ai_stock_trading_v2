@@ -135,9 +135,33 @@ def test_no_stop_is_restored_while_the_late_exit_cancel_is_unconfirmed(h, monkey
 
     monkeypatch.setattr(manager, "_exit_failed", surfaces_now)
     h.clock.now = IN_SESSION + timedelta(minutes=10)
-    h.manage()
+    assert h.manage()["results"][0]["exit"] == "WAITING_FOR_EXIT_CANCEL"
     assert sell.state == "new"
     assert _working_stops(h) == []                             # never a stop beside a working SELL
+
+    # The attempt stays open: the next pass keeps working on that SELL instead of selling beside it.
+    monkeypatch.setattr(manager, "_exit_failed", real_failed)
+    h.clock.now = IN_SESSION + timedelta(minutes=11)
+    h.manage()
+    assert len(h.orders("MARKET")) == 1                        # no corrective or second exit SELL
+    assert sell.state == "canceled"                            # this pass's cancel went through
+    assert len(_working_stops(h)) == 1                         # and only then was protection restored
+    h.manage()
+    assert len(h.orders("MARKET")) == 1 and len(_working_stops(h)) == 1
+
+
+def test_exit_waits_for_a_pending_stop_cancel_across_passes(h):
+    _filled(h)
+    h.gateway.cancel_settles_immediately = False
+    assert h.exit()["exit"] == "WAITING_FOR_STOP_CANCEL"
+    assert h.leg().state == "pending_cancel"
+    h.manage()                                                 # still pending: no SELL beside the stop
+    assert h.orders("MARKET") == []
+    h.gateway.settle_pending_cancel(h.leg().broker_order_id)
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "WORKING"
+    (sell,) = h.orders("MARKET")
+    assert sell.quantity == 1
 
 
 # ---- exit of a partly filled multi-share entry ------------------------------------------------------
