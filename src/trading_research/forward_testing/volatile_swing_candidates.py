@@ -59,7 +59,8 @@ from ..strategies.contracts import (
     derive_strategy_signal_content_id,
 )
 from ..strategies.controls import STRATEGY_MODE_PAPER, STRATEGY_MODE_SHADOW
-from ..strategies.earnings_dates import load_earnings_dates
+from ..strategies.earnings_dates import load_earnings_dates, load_upcoming_report_dates, merge_report_dates
+from ..strategies.earnings_surprise import EarningsSurpriseError
 from ..strategies.volatile_swing import STRATEGY_ID, earnings_window_evidence, order_candidates
 from .candidates import MINIMUM_ACTIVATION_STAGE, build_signal_record, evaluation_input_hash
 
@@ -129,8 +130,12 @@ def run_volatile_swing_candidates(
     *, as_of: date, snapshot_path: Path | str | None, assets_csv: Path | str, earnings_csv: Path | str, conn,
     data_source: str = "alpaca", strategy_config_path: Path | str | None = None,
     screening_config_path: Path | str | None = None, env: Mapping[str, str] | None = None,
-    now: datetime | None = None, feed: str = "sip",
+    now: datetime | None = None, feed: str = "sip", upcoming_earnings_csv: Path | str | None = None,
 ) -> dict:
+    """`upcoming_earnings_csv` is the operator's calendar of scheduled report dates
+    (`earnings_dates.load_upcoming_report_dates`). The earnings guard needs a report after the holding
+    window, which filed history alone can never show for the current session: without the calendar every
+    otherwise eligible signal is blocked with `earnings_not_covered` (fail closed)."""
     if data_source not in DATA_SOURCES:
         raise BacktestError(f"unknown data source {data_source!r}; expected one of {DATA_SOURCES}")
     config = load_strategy_config(strategy_config_path)
@@ -152,6 +157,14 @@ def run_volatile_swing_candidates(
     # Local inputs first, so a bad file fails before any fetch.
     asset_meta = load_asset_meta(assets_csv)
     earnings, covered = load_earnings_dates(earnings_csv)
+    upcoming: dict[str, tuple[date, ...]] = {}
+    if upcoming_earnings_csv is not None:
+        try:
+            upcoming = load_upcoming_report_dates(upcoming_earnings_csv, as_of=as_of, decided_at=clock)
+        except EarningsSurpriseError as exc:
+            raise BacktestError(f"upcoming-earnings calendar refused: {exc}") from exc
+        # Coverage still needs filed history before the session: `covered` stays the filed CSV's set.
+        earnings = merge_report_dates(earnings, upcoming)
     names = candidate_symbols(asset_meta)
     if not names:
         raise BacktestError(f"no common-stock candidates in the asset export {assets_csv}")
@@ -230,7 +243,10 @@ def run_volatile_swing_candidates(
             "size": len(universe_today.eligible), "symbols": list(universe_today.eligible),
             "exclusion_counts": dict(sorted(exclusions.items())),
         },
-        "earnings": {"symbols_covered": len(covered)},
+        "earnings": {
+            "symbols_covered": len(covered), "upcoming_calendar": upcoming_earnings_csv is not None,
+            "symbols_with_upcoming_dates": len(upcoming),
+        },
         "evaluations": len(evaluations),
         "status_counts": replay.status_counts if replay is not None else {},
         "reason_code_counts": replay.reason_code_counts if replay is not None else {},
@@ -244,5 +260,10 @@ def run_volatile_swing_candidates(
             "configuration fail a symbol with screener_gate_failed:<gate>, which can leave the universe narrower "
             "than the plan's price >= $10 screen alone.",
             "Production-only screening gates are recorded as NOT_EVALUATED.",
+            *(() if upcoming_earnings_csv is not None else (
+                "No upcoming-earnings calendar was given: filed reports cannot show a report after the holding "
+                "window, so every otherwise eligible signal is blocked with earnings_not_covered. Pass "
+                "--upcoming-earnings-csv to produce entries.",
+            )),
         ],
     }

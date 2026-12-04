@@ -3247,6 +3247,7 @@ def strategy_candidates_cli(
 def volatile_swing_candidates_cli(
     db_path: Path, *, as_of, data_source: str, snapshot: Path | None, assets_csv: Path, earnings_csv: Path,
     feed: str, strategy_config: Path | None, screening_config: Path | None,
+    upcoming_earnings_csv: Path | None = None,
 ) -> dict:
     """`volatile-swing-candidates` CLI command (docs/volatile-swing-plan.md Step 6A.2).
 
@@ -3268,7 +3269,7 @@ def volatile_swing_candidates_cli(
             return run_volatile_swing_candidates(
                 as_of=as_of, snapshot_path=snapshot, assets_csv=assets_csv, earnings_csv=earnings_csv, conn=conn,
                 data_source=data_source, strategy_config_path=strategy_config,
-                screening_config_path=screening_config, feed=feed,
+                screening_config_path=screening_config, feed=feed, upcoming_earnings_csv=upcoming_earnings_csv,
             )
     except BacktestError as exc:  # curated messages; they never carry credentials or raw provider text
         return {"error": {"code": "CANDIDATES_ERROR", "message": _bounded_message(exc)}}
@@ -3982,6 +3983,11 @@ def main(argv: list[str] | None = None) -> int:
     p_vs_candidates.add_argument("--as-of", required=True, type=date.fromisoformat, help="A closed trading session")
     p_vs_candidates.add_argument("--assets-csv", required=True, type=Path, help="The operator's Alpaca asset export (data/alpaca-assets.csv)")
     p_vs_candidates.add_argument("--earnings-csv", required=True, type=Path, help="Earnings report dates (data/volatile-swing-earnings.csv)")
+    p_vs_candidates.add_argument(
+        "--upcoming-earnings-csv", type=Path, default=None,
+        help="Scheduled report dates (symbol,report_date,source,captured_at), captured at most 14 days before "
+             "--as-of. Without it every signal is blocked with earnings_not_covered.",
+    )
     p_vs_candidates.add_argument("--data-source", required=True, choices=("fixture", "alpaca"))
     p_vs_candidates.add_argument("--snapshot", type=Path, default=None, help="One snapshot file per session: read if present, else fetched once and written (required for alpaca)")
     p_vs_candidates.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca bar feed for a fetch (default sip)")
@@ -4115,7 +4121,7 @@ def main(argv: list[str] | None = None) -> int:
             args.db if args.db is not None else VOLATILE_SWING_DB,
             as_of=args.as_of, data_source=args.data_source, snapshot=args.snapshot, assets_csv=args.assets_csv,
             earnings_csv=args.earnings_csv, feed=args.feed, strategy_config=args.strategy_config,
-            screening_config=args.screening_config,
+            screening_config=args.screening_config, upcoming_earnings_csv=args.upcoming_earnings_csv,
         )
         print(json.dumps(outcome, indent=2, sort_keys=True, default=str))
         return 0 if "error" not in outcome else 2

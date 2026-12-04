@@ -62,6 +62,56 @@ def load_report_dates_csv(path: str | Path) -> dict[str, tuple[date, ...]]:
     return {symbol: tuple(sorted(days)) for symbol, days in rows.items()}
 
 
+UPCOMING_CALENDAR_MAX_AGE_DAYS = 14
+
+
+def load_upcoming_report_dates(
+    path: str | Path, *, as_of: date, decided_at: datetime, max_age_days: int = UPCOMING_CALENDAR_MAX_AGE_DAYS,
+) -> dict[str, tuple[date, ...]]:
+    """Scheduled (not yet filed) report dates for a live decision on session `as_of`, from the date-only CSV
+    format with the scheduled date in `report_date`.
+
+    The SEC CSV holds filed reports only, so it can never show the report after a prospective holding window,
+    and the guard (`earnings_window_covered`) needs one. This calendar supplies it, point in time and fail
+    closed: only dates strictly after `as_of` are read (filed history stays the SEC CSV's); every row must have
+    been captured no later than `decided_at` and no more than `max_age_days` calendar days before `as_of`, so a
+    calendar from after the decision or a stale one is refused outright rather than partly used."""
+    if decided_at.tzinfo is None or decided_at.utcoffset() is None:
+        raise EarningsSurpriseError("decided_at must be timezone-aware")
+    rows = load_report_dates_csv(path)
+    captured = _captured_times(Path(path))
+    for line, moment in captured:
+        if moment > decided_at:
+            raise EarningsSurpriseError(
+                f"line {line}: upcoming-earnings calendar was captured {moment.isoformat()}, after the decision "
+                f"time {decided_at.isoformat()}"
+            )
+        if (as_of - moment.date()).days > max_age_days:
+            raise EarningsSurpriseError(
+                f"line {line}: upcoming-earnings calendar captured {moment.date().isoformat()} is more than "
+                f"{max_age_days} days before {as_of.isoformat()}; refresh it"
+            )
+    upcoming = {symbol: tuple(day for day in days if day > as_of) for symbol, days in rows.items()}
+    return {symbol: days for symbol, days in upcoming.items() if days}
+
+
+def _captured_times(path: Path) -> list[tuple[int, datetime]]:
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle)
+        next(reader, None)
+        return [(line, datetime.fromisoformat(fields[3].strip())) for line, fields in enumerate(reader, start=2)]
+
+
+def merge_report_dates(
+    filed: dict[str, tuple[date, ...]], upcoming: dict[str, tuple[date, ...]],
+) -> dict[str, tuple[date, ...]]:
+    """Filed and scheduled report dates per symbol, sorted and de-duplicated."""
+    merged = {symbol: set(days) for symbol, days in filed.items()}
+    for symbol, days in upcoming.items():
+        merged.setdefault(symbol, set()).update(days)
+    return {symbol: tuple(sorted(days)) for symbol, days in merged.items()}
+
+
 def load_earnings_dates(path: str | Path) -> tuple[dict[str, tuple[date, ...]], frozenset[str]]:
     """Report dates per symbol and the covered symbols, from either CSV format (chosen by exact header)."""
     header = _read_header(Path(path))

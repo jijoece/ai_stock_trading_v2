@@ -74,12 +74,24 @@ command refuses until you edit `config/strategies.yaml` (a reviewed change, neve
 ```bash
 python -m trading_research.cli volatile-swing-candidates --as-of 2026-12-04 \
   --assets-csv data/alpaca-assets.csv --earnings-csv data/volatile-swing-earnings.csv \
+  --upcoming-earnings-csv data/forward/upcoming-earnings-2026-12-04.csv \
   --data-source alpaca --snapshot data/forward/volatile-swing-2026-12-04.snapshot.json
 ```
 
 Run after the close, once per session, with one snapshot file per session (`--feed sip` is the
 default). The CLI is a `trading_research.cli` subcommand; `scripts/volatile_swing_step7.py` is the
 separate Step 5 tuning entry and does not take this command.
+
+- **Upcoming earnings calendar (needed for any entry).** The earnings guard treats a holding
+  window as covered only when a recorded report falls after it. The SEC CSV holds filed reports
+  only, so for the current session it can never show one, and without a calendar every otherwise
+  eligible signal is blocked with `earnings_not_covered` (the output's caveats say so). Pass your
+  own calendar of scheduled report dates in the same four-column format
+  (`symbol,report_date,source,captured_at`, `report_date` = the scheduled date). It is read point
+  in time: only dates after `--as-of` are used, and every row must have been captured no later than
+  the run and at most 14 days before `--as-of`, otherwise the command refuses. A scheduled date
+  inside the holding window blocks the entry with `earnings_in_holding_window`. The backtest is
+  unchanged and still uses filed dates only.
 
 - **Data and runtime.** The first run for a session fetches about 290 sessions of daily bars
   (the screen's 220-session minimum plus the 60-bar ATR window, plus warm-up) for SPY and every

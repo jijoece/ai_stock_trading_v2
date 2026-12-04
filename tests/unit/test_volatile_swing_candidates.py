@@ -274,6 +274,60 @@ def test_report_and_persisted_evaluations(world):
     json.dumps(report)  # the report is plain JSON
 
 
+def _upcoming(tmp_path, *, name="upcoming.csv", day="2024-08-09", captured="2024-06-27T22:00:00+00:00",
+              symbols=STOCKS):
+    path = tmp_path / name
+    path.write_text("\n".join([
+        "symbol,report_date,source,captured_at",
+        *(f"{s},{day},calendar,{captured}" for s in symbols),
+    ]) + "\n")
+    return path
+
+
+def test_filed_history_alone_cannot_cover_the_current_session(world):
+    # The documented SEC CSV holds only filed reports: nothing after the June 28 holding window.
+    filed_only = _earnings(world["tmp"], name="filed.csv", reports=("2024-02-09", "2024-05-10"))
+    report = _run(world, earnings_csv=filed_only)
+    assert report["eligible_signals"] == []
+    assert report["reason_code_counts"]["earnings_not_covered"] == 2
+    assert report["earnings"]["upcoming_calendar"] is False
+    assert any("upcoming-earnings calendar" in caveat for caveat in report["caveats"])
+
+
+def test_an_upcoming_calendar_supplies_the_report_after_the_window(world):
+    filed_only = _earnings(world["tmp"], name="filed.csv", reports=("2024-02-09", "2024-05-10"))
+    report = _run(world, earnings_csv=filed_only, upcoming_earnings_csv=_upcoming(world["tmp"]))
+    assert [s["symbol"] for s in report["eligible_signals"]] == ["AAA", "BBB"]
+    assert report["earnings"] == {
+        "symbols_covered": len(STOCKS), "upcoming_calendar": True, "symbols_with_upcoming_dates": len(STOCKS),
+    }
+    assert not any("upcoming-earnings calendar" in caveat for caveat in report["caveats"])
+
+
+def test_a_scheduled_report_inside_the_holding_window_blocks_the_entry(world):
+    filed_only = _earnings(world["tmp"], name="filed.csv", reports=("2024-02-09", "2024-05-10"))
+    report = _run(world, earnings_csv=filed_only, upcoming_earnings_csv=_upcoming(world["tmp"], day="2024-07-02"))
+    assert report["eligible_signals"] == []
+    assert report["reason_code_counts"]["earnings_in_holding_window"] == 2
+
+
+@pytest.mark.parametrize("captured, match", [
+    ("2024-07-02T00:00:00+00:00", "after the decision"),   # captured after NOW (July 1)
+    ("2024-06-01T00:00:00+00:00", "refresh it"),           # 27 days before the session
+])
+def test_a_future_or_stale_calendar_is_refused(world, captured, match):
+    with pytest.raises(BacktestError, match=match):
+        _run(world, upcoming_earnings_csv=_upcoming(world["tmp"], captured=captured))
+    assert _rows(world) == []
+
+
+def test_calendar_rows_on_or_before_the_session_are_ignored(world):
+    filed_only = _earnings(world["tmp"], name="filed.csv", reports=("2024-02-09", "2024-05-10"))
+    report = _run(world, earnings_csv=filed_only, upcoming_earnings_csv=_upcoming(world["tmp"], day="2024-06-28"))
+    assert report["earnings"]["symbols_with_upcoming_dates"] == 0
+    assert report["eligible_signals"] == []
+
+
 def test_non_eligible_evaluations_are_persisted_too(world):
     earnings = _earnings(world["tmp"], name="blocked.csv", reports=("2024-05-10", "2024-07-02", "2024-08-09"))
     report = _run(world, earnings_csv=earnings)
