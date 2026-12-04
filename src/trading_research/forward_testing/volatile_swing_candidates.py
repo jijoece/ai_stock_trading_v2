@@ -10,10 +10,13 @@ It reuses, not copies, the backtest's pieces: the operator's asset export picks 
 `replay_universe` (the one place the backtest drives the scanner) evaluates the screened symbols, so the
 signals for a session equal the backtest's signals for it. `order_candidates` ranks the ELIGIBLE ones.
 
-Data: one snapshot per session, via `acquire_snapshot` with the SIP feed. History runs
+Data: one snapshot pair per session, via `acquire_snapshot` with the SIP feed: the split-adjusted snapshot
+drives history, ATR and signals, and its unadjusted companion (`<name>.raw.json` beside it) is the only
+basis of the screen's $10 close and dollar-volume rules, as in the backtest. The split adjustment applies
+every split known at fetch time, which can postdate the session. History runs
 `SNAPSHOT_HISTORY_SESSIONS` sessions back (the universe screen's 220-session minimum plus the 60-bar
-ATR window) before the generic warm-up. The snapshot file is written once; a rerun with the same path reads
-it and touches no credential or network. A first fetch makes one request per candidate symbol, about 0.35 s
+ATR window) before the generic warm-up. Each snapshot file is written once; a rerun with the same path reads
+both and touches no credential or network. A first fetch makes one request per candidate symbol, about 0.35 s
 apart (thousands of symbols: tens of minutes), and nothing is written until it finishes.
 
 A session is recorded once per scanner configuration. A rerun must reproduce exactly the evaluations already
@@ -41,7 +44,12 @@ from ..backtesting.models import BacktestError
 from ..backtesting.screening_profile import profile_hash
 from ..backtesting.signal_replay import ReplayEvaluation
 from ..backtesting.strategy_backtest_runner import DATA_SOURCES, acquire_snapshot
-from ..backtesting.volatile_swing_report import load_bars, replay_universe
+from ..backtesting.volatile_swing_report import (
+    PRICE_BASIS_ADJUSTMENT,
+    load_bars,
+    price_basis_snapshot_path,
+    replay_universe,
+)
 from ..backtesting.volatile_swing_step7 import BENCHMARK, candidate_symbols, early_end_exempt_symbols
 from ..backtesting.volatile_universe import ATR_WINDOW_BARS, load_asset_meta, screen_universe
 from ..evaluation.market_calendar import regular_session_close
@@ -169,18 +177,26 @@ def run_volatile_swing_candidates(
     if not names:
         raise BacktestError(f"no common-stock candidates in the asset export {assets_csv}")
 
-    snapshot = acquire_snapshot(
-        data_source=data_source, snapshot_path=snapshot_path, symbols=tuple(sorted({*names, BENCHMARK})),
-        start=_snapshot_start(as_of), end=as_of, adjustment="split", env=env, now=clock,
-        delisted=early_end_exempt_symbols(asset_meta), feed=feed,
+    snapshot_args: dict = dict(
+        data_source=data_source, symbols=tuple(sorted({*names, BENCHMARK})), start=_snapshot_start(as_of),
+        end=as_of, env=env, now=clock, delisted=early_end_exempt_symbols(asset_meta), feed=feed,
+    )
+    snapshot = acquire_snapshot(snapshot_path=snapshot_path, adjustment="split", **snapshot_args)
+    # The split adjustment applies every split known when the data is fetched, which can be after `as_of`;
+    # the universe screen's price and dollar-volume rules therefore read the unadjusted companion, exactly as
+    # the backtest does (`volatile_universe` "Price basis").
+    price_snapshot = acquire_snapshot(
+        snapshot_path=price_basis_snapshot_path(snapshot_path), adjustment=PRICE_BASIS_ADJUSTMENT, **snapshot_args,
     )
     provider = AlpacaHistoricalDataProvider(snapshot)
     # A fixed lookback, so the result does not depend on how much history the snapshot file holds.
-    bars = load_bars(provider, {*names, BENCHMARK}, start=warmup_start(_snapshot_start(as_of)), end=as_of)
+    lookback_start = warmup_start(_snapshot_start(as_of))
+    bars = load_bars(provider, {*names, BENCHMARK}, start=lookback_start, end=as_of)
     if BENCHMARK not in bars:
         raise BacktestError(f"no bars for benchmark {BENCHMARK}")
     stock_bars = {symbol: found for symbol, found in bars.items() if symbol != BENCHMARK}
-    screened = screen_universe([as_of], stock_bars, asset_meta)
+    price_bars = load_bars(AlpacaHistoricalDataProvider(price_snapshot), names, start=lookback_start, end=as_of)
+    screened = screen_universe([as_of], stock_bars, asset_meta, price_bars_by_symbol=price_bars)
     universe_today = screened[as_of]
 
     evaluations: list[ReplayEvaluation] = []
@@ -234,6 +250,8 @@ def run_volatile_swing_candidates(
             "provider": snapshot.provider, "price_adjustment": snapshot.adjustment,
             "snapshot_hash": snapshot.content_hash, "fetch_start": snapshot.fetch_start.isoformat(),
             "snapshot_end": snapshot.end.isoformat(),
+            "screen_price_snapshot_hash": price_snapshot.content_hash,
+            "screen_price_adjustment": price_snapshot.adjustment,
         },
         "screening_profile_hash": profile, "benchmark": BENCHMARK,
         "universe": {

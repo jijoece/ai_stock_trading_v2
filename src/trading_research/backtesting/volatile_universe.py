@@ -22,11 +22,12 @@ much history exists. It uses no bar after the session.
 Price basis. Rules 2 and 3 are dollar thresholds on what the session actually
 traded at. Split-adjusted history is not point-in-time for them: a split after
 the session rescales that session's close by a factor nobody knew yet (a stock
-at $2 that later reverse-splits 1:10 reads $20). Backtests therefore pass the
-unadjusted bars as `price_bars_by_symbol`; rules 2 and 3 read only those, while
-history, ATR and the signals keep the adjusted bars. Without them (the daily
-candidates, whose bars are adjusted only for splits up to that same session)
-the adjusted bars are used for every rule.
+at $2 that later reverse-splits 1:10 reads $20). Backtests and the daily
+candidates (whose split adjustment applies every split known at fetch time,
+which can postdate the session) therefore pass the unadjusted bars as
+`price_bars_by_symbol`; rules 2 and 3 read only those, while history, ATR and
+the signals keep the adjusted bars. Without them the adjusted bars are used for
+every rule.
 
 No broker, model, scheduler or network import lives here.
 """

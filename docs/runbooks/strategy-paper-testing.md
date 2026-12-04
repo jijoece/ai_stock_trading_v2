@@ -96,9 +96,13 @@ separate Step 5 tuning entry and does not take this command.
 - **Data and runtime.** The first run for a session fetches about 290 sessions of daily bars
   (the screen's 220-session minimum plus the 60-bar ATR window, plus warm-up) for SPY and every
   common-stock candidate in the export, active or delisted: one request per symbol, about 0.35 s
-  apart. With the current export (5,872 candidates) that is at least 35 minutes, and nothing is
-  written until it finishes. The snapshot file is then written once; rerunning the same
-  command reads it and touches no credential or network. If the free plan refuses recent SIP data
+  apart. It fetches twice: the split-adjusted snapshot (`--snapshot`) for history, ATR and
+  signals, and its unadjusted companion beside it (`<name>.raw.json`) that alone feeds the
+  screen's `$10` close and dollar-volume rules, as in the backtest. Alpaca applies every split
+  known at fetch time, so without the companion a later reverse split would rescale an earlier
+  session's close. With the current export (5,872 candidates) that is at least 70 minutes, and
+  nothing is written until each fetch finishes. Each file is then written once; rerunning the
+  same command reads both and touches no credential or network. If the free plan refuses recent SIP data
   right after the close, the fetch fails for SPY and writes nothing; run it later or the next
   morning before 09:30 ET.
 - **What it evaluates.** The same pieces as the backtest: `screen_universe` for the session

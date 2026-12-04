@@ -27,7 +27,7 @@ from trading_research.backtesting.alpaca_history import (
 from trading_research.backtesting.fixture_history import FIXTURE_PROVIDER
 from trading_research.backtesting.models import BacktestError
 from trading_research.backtesting.screening_profile import profile_hash
-from trading_research.backtesting.volatile_swing_report import run_configuration
+from trading_research.backtesting.volatile_swing_report import price_basis_snapshot_path, run_configuration
 from trading_research.backtesting.volatile_universe import load_asset_meta, screen_universe
 from trading_research.evaluation.market_calendar import is_trading_day
 from trading_research.evidence_providers.models import PriceBar
@@ -120,14 +120,37 @@ class Client:
         return close, close + d("0.1"), close - d("0.1"), close
 
 
-def _write_snapshot(path: pathlib.Path, *, start: date = AS_OF - timedelta(days=125), end: date = AS_OF):
-    snapshot = fetch_snapshot(
-        Client(), symbols=(*STOCKS, "DELI", "SPY"), start=start, end=end, adjustment="split",
-        as_of=datetime(end.year, end.month, end.day, 23, 59, 59, tzinfo=timezone.utc), provider=FIXTURE_PROVIDER,
-        delisted=(*STOCKS, "DELI"),
-    )
-    write_snapshot(path, snapshot)
-    return snapshot
+class ReverseSplitClient(Client):
+    """AAA reverse-splits 1:10 after AS_OF: it traded near $2 (on ten times the shares) through AS_OF, so only
+    the split-adjusted history, fetched after the split, shows it near $20. Dollar volume is the same either way."""
+
+    def get_price_history(self, symbol, *, start, end, as_of, adjustment="raw"):
+        bars = super().get_price_history(symbol, start=start, end=end, as_of=as_of, adjustment=adjustment)
+        if symbol != "AAA" or adjustment != "raw":
+            return bars
+        tenth = Decimal("10")
+        return tuple(PriceBar(
+            symbol=bar.symbol, session_date=bar.session_date, open=bar.open / tenth, high=bar.high / tenth,
+            low=bar.low / tenth, close=bar.close / tenth, volume=bar.volume * 10, adjusted=False,
+            provider=bar.provider,
+        ) for bar in bars)
+
+
+def _write_snapshot(
+    path: pathlib.Path, *, start: date = AS_OF - timedelta(days=125), end: date = AS_OF, client: Client | None = None,
+):
+    """Write the split-adjusted snapshot and its unadjusted companion (`<name>.raw.json`), as a fetch does."""
+    snapshots = {}
+    price_path = price_basis_snapshot_path(path)
+    assert price_path is not None
+    for adjustment, target in (("split", path), ("raw", price_path)):
+        snapshots[adjustment] = fetch_snapshot(
+            client or Client(), symbols=(*STOCKS, "DELI", "SPY"), start=start, end=end, adjustment=adjustment,
+            as_of=datetime(end.year, end.month, end.day, 23, 59, 59, tzinfo=timezone.utc),
+            provider=FIXTURE_PROVIDER, delisted=(*STOCKS, "DELI"),
+        )
+        write_snapshot(target, snapshots[adjustment])
+    return snapshots["split"]
 
 
 def _assets(tmp_path):
@@ -388,16 +411,48 @@ def test_the_alpaca_snapshot_is_fetched_once_with_the_sip_feed_and_enough_histor
     monkeypatch.setattr(runner, "alpaca_client_from_environment", factory)
     path = world["tmp"] / "fetched" / "2024-06-28.json"
     report = _run(world, data_source="alpaca", snapshot_path=path)
-    assert feeds == ["sip"]
-    assert sorted(client.requested) == sorted((*STOCKS, "DELI", "SPY"))
+    assert feeds == ["sip", "sip"]  # the split-adjusted snapshot, then its unadjusted companion
+    assert sorted(client.requested) == sorted((*STOCKS, "DELI", "SPY") * 2)
     snapshot = read_snapshot(path)
     assert snapshot.end == AS_OF and snapshot.adjustment == "split" and "DELI" not in snapshot.symbols
     assert len(snapshot.bars_by_symbol["SPY"]) >= 280
+    price_snapshot = read_snapshot(path.with_name("2024-06-28.raw.json"))
+    assert price_snapshot.end == AS_OF and price_snapshot.adjustment == "raw"
+    assert set(price_snapshot.symbols) == set(snapshot.symbols)
     assert report["data"]["provider"] == SNAPSHOT_PROVIDER and len(report["eligible_signals"]) == 2
+    assert report["data"]["screen_price_snapshot_hash"] == price_snapshot.content_hash
+    assert report["data"]["screen_price_adjustment"] == "raw"
 
     monkeypatch.setattr(runner, "alpaca_client_from_environment", _forbidden_client)
     again = _run(world, data_source="alpaca", snapshot_path=path)
     assert again["recorded"] == 0 and again["data"]["snapshot_hash"] == snapshot.content_hash
+    assert again["data"]["screen_price_snapshot_hash"] == price_snapshot.content_hash
+
+
+def test_a_split_after_the_session_cannot_change_its_eligibility(world, monkeypatch):
+    """AAA traded near $2 through AS_OF and reverse-splits 1:10 later. A fetch after the split shows it near
+    $20 in split-adjusted history; the screen's $10 rule reads the unadjusted companion, so AAA stays out."""
+    client = ReverseSplitClient(provider=SNAPSHOT_PROVIDER)
+    monkeypatch.setattr(runner, "alpaca_client_from_environment", lambda env=None, *, feed="iex": client)
+    path = world["tmp"] / "split" / "2024-06-28.json"
+    report = _run(world, data_source="alpaca", snapshot_path=path)
+
+    adjusted = read_snapshot(path)
+    assert adjusted.bars_by_symbol["AAA"][-1].close == Decimal("18.0")  # what the split-adjusted rule would read
+    assert "AAA" not in report["universe"]["symbols"]
+    assert report["universe"]["exclusion_counts"].get("price_below_minimum") == 1
+    assert [entry["symbol"] for entry in report["eligible_signals"]] == ["BBB"]
+    assert {row["symbol"] for row in _rows(world)} == set(report["universe"]["symbols"])
+
+    # Control: the same split-adjusted bars alone would have let AAA in.
+    provider = AlpacaHistoricalDataProvider(adjusted)
+    end_of_data = datetime(2024, 6, 28, 23, 59, 59, tzinfo=timezone.utc)
+    stock_bars = {
+        s: provider.bars(symbol=s, start=adjusted.fetch_start, end=AS_OF, as_of=end_of_data)
+        for s in adjusted.symbols if s != "SPY"
+    }
+    adjusted_only = screen_universe([AS_OF], stock_bars, load_asset_meta(world["kwargs"]["assets_csv"]))
+    assert "AAA" in adjusted_only[AS_OF].eligible
 
 
 def _forbidden_client(*_args, **_kwargs):
