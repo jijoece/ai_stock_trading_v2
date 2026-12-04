@@ -23,6 +23,9 @@ What it does
   at mode `paper` and stage >= STAGE_6_SUPERVISED_ALPACA_PAPER, and the
   operator-recorded overnight GTC evidence file. Anything missing refuses with
   every reason. Live is never possible: the runtime client is paper only.
+  Until broker fills are applied to the local paper-book ledger
+  (`LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE`), the gate stays closed whatever the
+  configuration says.
 * **Entries** (`submit_attached_entry`): before 09:30 ET on the entry session,
   one OTO GTC order per approved intent: a LIMIT BUY at the signal's limit
   (rounded down to the tick) carrying a stop-market SELL leg at the signal's
@@ -73,6 +76,7 @@ from typing import Protocol, cast
 from zoneinfo import ZoneInfo
 
 from ..evaluation.market_calendar import (
+    MarketCalendarError,
     add_trading_days,
     is_market_open,
     is_trading_day,
@@ -95,6 +99,16 @@ STRATEGY_ID = "volatile_swing"
 MINIMUM_STAGE = "STAGE_6_SUPERVISED_ALPACA_PAPER"
 EVIDENCE_SCHEMA = "volatile-swing-overnight-gtc-evidence.v1"
 MARKET_TZ = ZoneInfo("America/New_York")
+
+# Hard block for Stage 6. `record_broker_fills` only appends broker fills to
+# `paper_external_broker_fills`; nothing yet applies them to the local book's
+# positions, cash, intent status or drawdown breaker, and the local signal exit
+# and time stop cannot see broker-held positions. Enabling broker actions before
+# that bridge exists would leave the local risk state blind to real paper
+# positions, so the gate refuses while this is False. Only the change that
+# implements and tests the fill bridge may set it to True; it is a code
+# constant, not configuration, so no config edit can open the gate.
+LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE = False
 
 EXIT_REASONS = ("SIGNAL_EXIT", "TIME_STOP", "OPERATOR_EXIT")
 
@@ -194,9 +208,23 @@ def load_overnight_gtc_evidence(path: Path) -> dict:
     observed_at = _evidence_time(record.get("observed_at"), "observed_at")
     placed_session = date.fromisoformat(str(record.get("placed_session")))
     observed_session = date.fromisoformat(str(record.get("observed_session")))
+    # Each declared session must be the New York date of its own timestamp (as
+    # the 06g producer writes it), so a record cannot declare a later session
+    # while its observation actually happened on the placement session's evening.
+    if _session_of(placed_at) != placed_session:
+        raise ValueError("overnight GTC evidence placed_at does not fall on placed_session (New York date)")
+    if _session_of(observed_at) != observed_session:
+        raise ValueError("overnight GTC evidence observed_at does not fall on observed_session (New York date)")
     if observed_session <= placed_session or observed_at <= placed_at:
         raise ValueError("overnight GTC evidence must be observed on a later session than it was placed")
-    if observed_at < regular_session_close(placed_session).astimezone(timezone.utc):
+    try:
+        sessions_ok = is_trading_day(placed_session) and is_trading_day(observed_session)
+        placement_close = regular_session_close(placed_session).astimezone(timezone.utc)
+    except MarketCalendarError as exc:
+        raise ValueError(f"overnight GTC evidence sessions cannot be resolved: {exc}") from exc
+    if not sessions_ok:
+        raise ValueError("overnight GTC evidence placed_session and observed_session must be trading sessions")
+    if observed_at < placement_close:
         raise ValueError("overnight GTC evidence was observed before the placement session closed")
     if record.get("observed_parent_state") != "filled":
         raise ValueError("overnight GTC evidence must show the OTO entry filled (an active, not held, stop leg)")
@@ -214,6 +242,11 @@ def evaluate_attached_order_gate(
     reasons: list[str] = []
     attached = config.external_broker.attached_orders
     external = config.external_broker
+    if not LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE:
+        reasons.append(
+            "broker fills are not yet applied to the local paper-book ledger "
+            "(positions, cash, exits, drawdown breaker); stage 6 is blocked until that bridge lands"
+        )
     if not attached.enabled:
         reasons.append("external_broker.attached_orders.enabled is false (disabled by default)")
     if not config.enabled or not config.is_book_enabled(book_id):

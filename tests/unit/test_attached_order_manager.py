@@ -119,6 +119,9 @@ class Harness:
         monkeypatch.setattr(dispatcher_module, "datetime", FrozenDatetime)
         monkeypatch.setattr(det_module, "_ATTACHED_EPOCH", PRE_OPEN)
         monkeypatch.setattr(manager, "current_activation_state", lambda conn: ActivationState("ACTIVE", {}))
+        # Test seam: the shipped hard block (no local-ledger fill bridge yet) is
+        # lifted so the manager's broker paths can be exercised in process.
+        monkeypatch.setattr(manager, "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE", True)
         self.gateway = det_module.DeterministicBrokerGateway(partial_fill_leg_policy=policy)
         runtime_config = RuntimeConfiguration(
             broker_provider="alpaca", alpaca_api_key="k", alpaca_api_secret="s", alpaca_is_paper_flag=True,
@@ -299,6 +302,54 @@ def test_gate_requires_stage_six_and_valid_overnight_evidence(h, tmp_path):
         (h.root / "evidence.json").write_text(json.dumps({**evidence("acct_x"), **change}))
         assert not manager.evaluate_attached_order_gate(h.conn, config=h.config, strategy_config=h.strategy,
                                                         book_id=BOOK, repo_root=h.root).allowed
+
+
+def test_stage_six_is_hard_blocked_until_broker_fills_reach_the_local_ledger(h, monkeypatch):
+    # REVIEW_FINDINGS P1: broker fills are only recorded, not applied to the local
+    # book, so the shipped gate must refuse even with every other condition met.
+    assert manager.evaluate_attached_order_gate(h.conn, config=h.config, strategy_config=h.strategy,
+                                                book_id=BOOK, repo_root=h.root).allowed
+    monkeypatch.setattr(manager, "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE", False)
+    gate = manager.evaluate_attached_order_gate(h.conn, config=h.config, strategy_config=h.strategy,
+                                                book_id=BOOK, repo_root=h.root)
+    assert not gate.allowed and gate.evidence is None
+    assert gate.reasons == (next(r for r in gate.reasons if "local paper-book ledger" in r),)
+    for action in (h.submit, h.manage, h.exit,
+                   lambda: manager.reconcile_attached_orders(h.conn, **h.kwargs())):
+        with pytest.raises(eb.ExternalPaperError) as exc:
+            action()
+        assert exc.value.code == "ATTACHED_ORDERS_GATE_CLOSED"
+    assert h.gateway.attached_calls == [] and h.orders() == []
+
+
+def test_shipped_module_keeps_the_local_ledger_hard_block_closed():
+    source = (ROOT / "src" / "trading_research" / "paper_books" / "attached_order_manager.py").read_text()
+    assigned = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Assign)
+                and any(getattr(t, "id", None) == "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE" for t in node.targets)]
+    assert len(assigned) == 1 and isinstance(assigned[0].value, ast.Constant) and assigned[0].value.value is False
+
+
+@pytest.mark.parametrize("change, needle", [
+    # REVIEW_FINDINGS P2: a later declared session observed on the placement evening (17:00 ET).
+    ({"observed_at": "2027-02-01T22:00:00+00:00"}, "observed_at does not fall on observed_session"),
+    # Just after midnight UTC but still the placement evening in New York (20:30 ET).
+    ({"observed_at": "2027-02-02T01:30:00+00:00"}, "observed_at does not fall on observed_session"),
+    ({"placed_at": "2027-01-29T15:00:00+00:00"}, "placed_at does not fall on placed_session"),
+    ({"observed_at": "2027-02-06T15:00:00+00:00", "observed_session": "2027-02-06"}, "trading sessions"),
+])
+def test_evidence_session_must_match_its_own_timestamp(h, change, needle):
+    path = h.root / "evidence.json"
+    path.write_text(json.dumps({**evidence("acct_x"), **change}))
+    with pytest.raises(ValueError, match=needle):
+        manager.load_overnight_gtc_evidence(path)
+    assert not manager.evaluate_attached_order_gate(h.conn, config=h.config, strategy_config=h.strategy,
+                                                    book_id=BOOK, repo_root=h.root).allowed
+
+
+def test_pre_open_observation_on_the_next_session_is_valid_evidence(h):
+    path = h.root / "evidence.json"
+    path.write_text(json.dumps({**evidence("acct_x"), "observed_at": "2027-02-02T12:00:00+00:00"}))  # 07:00 ET
+    assert manager.load_overnight_gtc_evidence(path)["observed_session"] == "2027-02-02"
 
 
 def test_evidence_from_another_account_refuses_before_any_order(h):

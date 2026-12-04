@@ -442,7 +442,10 @@ The order manager is `paper_books/attached_order_manager.py`; it ships disabled
 > nothing turns the local signal exit or time stop into a broker exit request. While
 > `external_broker` is enabled for the book, the local lifecycle neither fills nor expires
 > its pending entry intents: it queues them for external submission and leaves them
-> pending. Enable stage 6 only after these land and this note is removed.
+> pending. Enable stage 6 only after these land and this note is removed. The manager
+> enforces this: while `LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE` is `False` in
+> `attached_order_manager.py`, its gate refuses every broker action whatever the
+> configuration says.
 
 ### 1. The overnight GTC gate (once, before anything else)
 
