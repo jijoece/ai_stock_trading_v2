@@ -528,6 +528,46 @@ def test_unfilled_entry_is_cancelled_after_its_validity_window(h):
     assert repo.load_order_intent(h.conn, BOOK, "intent-1")["status"] == eb.STATE_CANCELLED
 
 
+def _fill_during_validity_cancel(h, monkeypatch, *, quantity: int) -> None:
+    """The parent fills at the broker between the manager's pre-cancel read
+    and its validity-window CANCEL request (the race REVIEW_FINDINGS P1 named)."""
+    original = h.client.cancel_attached_order
+    parent_id = h.parent().broker_order_id
+
+    def racing_cancel(book_id, broker_order_id, account_fingerprint):
+        if broker_order_id == parent_id:
+            h.gateway.fill_attached(parent_id, quantity=quantity, price="50.00")
+        return original(book_id, broker_order_id, account_fingerprint)
+
+    monkeypatch.setattr(h.client, "cancel_attached_order", racing_cancel)
+
+
+def test_full_fill_racing_the_validity_cancel_is_covered_from_the_refreshed_view(h, monkeypatch):
+    h.submit()
+    h.clock.now = AFTER_CLOSE
+    _fill_during_validity_cancel(h, monkeypatch, quantity=1)
+    (result,) = h.manage()["results"]
+    # Coverage reads the post-cancel broker tree, not the pre-cancel snapshot (held 0).
+    assert (result["status"], result["held"], result["covered"]) == ("OK", 1, 1)
+    assert h.parent().state == "filled" and h.leg().state == "new"
+    assert not h.blocked()
+
+
+def test_partial_fill_racing_the_validity_cancel_is_flagged_as_a_coverage_gap(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False, policy="HELD_UNTIL_COMPLETE")
+    seed_intent(h.conn)
+    h.submit()
+    h.clock.now = AFTER_CLOSE
+    _fill_during_validity_cancel(h, monkeypatch, quantity=2)
+    (result,) = h.manage()["results"]
+    # The cancel took the held leg with it; the two racing shares must not be ignored.
+    assert result["status"] == manager.STATUS_COVERAGE_GAP
+    assert (result["filled"], result["held"], result["covered"], result["uncovered"]) == (2, 2, 0, 2)
+    assert h.parent().state == "canceled" and h.leg().state == "canceled"
+    assert any("CRITICAL_RECONCILIATION_ACTIVE" in reason for reason in h.blocked())
+    assert "coverage gap outside the regular session: corrective SELL deferred" in result["actions"]
+
+
 def test_stop_is_refreshed_at_the_same_level_before_the_gtc_age_limit(h):
     h.submit()
     h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
