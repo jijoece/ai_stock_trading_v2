@@ -718,7 +718,7 @@ def test_client_fails_closed_on_an_unknown_broker_state():
         "order_type": "LIMIT", "symbol": "VOLA", "side": "BUY", "quantity": 1, "filled_quantity": 0,
         "average_fill_price": None, "limit_price": "50.12", "stop_price": None, "time_in_force": "GTC",
         "status": "SUBMITTED", "broker_state": "new", "submitted_at": "t", "updated_at": "t", "replaces": None,
-        "replaced_by": None, "legs": [],
+        "replaced_by": None, "filled_at": None, "legs": [],
     }
     assert parse_attached_order(order)["broker_state"] == "new"
     with pytest.raises(ProtocolViolationError):

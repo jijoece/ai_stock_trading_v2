@@ -725,6 +725,7 @@ def _order_to_attached(order: Any, parent_broker_order_id: str | None = None) ->
         "quantity": getattr(order, "qty", None), "filled_quantity": getattr(order, "filled_qty", None),
         "time_in_force": _raw(raw_tif) if raw_tif is not None else None,
         "submitted_at": getattr(order, "submitted_at", None), "updated_at": getattr(order, "updated_at", None),
+        "filled_at": getattr(order, "filled_at", None),
     }
     return AttachedOrderPayload(
         broker_order_id=broker_order_id, client_order_id=str(getattr(order, "client_order_id", "") or ""),
@@ -738,7 +739,7 @@ def _order_to_attached(order: Any, parent_broker_order_id: str | None = None) ->
         status=_map_status(str(raw_status)), broker_state=str(raw_status),
         submitted_at=raw["submitted_at"], updated_at=raw["updated_at"],
         replaces=None if replaces is None else str(replaces),
-        replaced_by=None if replaced_by is None else str(replaced_by), legs=legs,
+        replaced_by=None if replaced_by is None else str(replaced_by), legs=legs, filled_at=raw["filled_at"],
     )
 
 

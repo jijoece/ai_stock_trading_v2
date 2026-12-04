@@ -554,6 +554,19 @@ option 2) and the reconciliation pass.
   entries until a later pass finds that scope consistent. It also records every broker fill
   for the soak report. Critical alerts (failed exits, stop re-placement) still need
   `shadow-alert-resolve` after you have checked the account.
+- **Exit outcome unknown** (`EXIT_OUTCOME_UNKNOWN`). If an exit SELL's submission times out and
+  the broker does not show it, the manager does not re-place the stop, because the SELL may be
+  live and a stop beside it would compete for the same shares. It looks the SELL up on every
+  pass. Only if the SELL is still not visible after `exit_fill_timeout_seconds` from its
+  submission does it treat the order as never placed, close the attempt and re-place the stop.
+  Before re-placing a stop it always cancels, and confirms the cancel of, any exit SELL that is
+  still working. An exit of a partly filled entry first cancels and confirms the entry's
+  remaining BUY, while the stop still rests.
+- **Fill time unrecoverable** (`FILL_TIME_UNRECOVERABLE`). Fill times come from the broker's
+  `filled_at`, from a still-working order's last update, or from the end time of an order that
+  was submitted and ended on the same market date. A partial fill on an order that ended on a
+  later session without `filled_at` cannot be dated, so it is not recorded and entries halt.
+  Check the account's fill activity and resolve it by hand before resuming.
 - **Kill switch.** Set it with `shadow-kill` with `RESEARCH_DATABASE_PATH` pointing at this
   book's database. It blocks new entries only; it never cancels a resting stop, so open
   positions stay protected. To close a position yourself, use the manager's

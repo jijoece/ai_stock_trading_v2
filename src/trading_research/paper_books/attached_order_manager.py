@@ -126,9 +126,15 @@ STATUS_RECONCILED = "ATTACHED_ORDERS_RECONCILED"
 STATUS_ORPHAN_ORDER = "ORPHAN_ORDER_OPEN"
 # Non-critical audit row: orphans of a closed, reconciled position cancelled.
 STATUS_ORPHANS_CANCELLED = "ATTACHED_ORPHANS_CANCELLED"
+# A broker fill whose execution time the order no longer shows (it ended unfilled or partly filled without a
+# broker `filled_at`): not recorded, so the soak report never dates it to the wrong session.
+STATUS_FILL_TIME_UNRECOVERABLE = "FILL_TIME_UNRECOVERABLE"
+# An exit SELL whose submission outcome is unknown: the stop is not re-placed while it may still be working.
+STATUS_EXIT_OUTCOME_UNKNOWN = "EXIT_OUTCOME_UNKNOWN"
 ATTACHED_CRITICAL_STATUSES = frozenset({
     STATUS_COVERAGE_GAP, STATUS_EXIT_FAILED, STATUS_STOP_UNPROTECTED, STATUS_ENTRY_REJECTED,
-    STATUS_MANAGER_FAULT, STATUS_ORPHAN_ORDER, "AMBIGUOUS_SUBMISSION", "ORDER_MISSING_AT_BROKER", "BROKER_ORDER_MISMATCH",
+    STATUS_MANAGER_FAULT, STATUS_ORPHAN_ORDER, STATUS_FILL_TIME_UNRECOVERABLE, STATUS_EXIT_OUTCOME_UNKNOWN,
+    "AMBIGUOUS_SUBMISSION", "ORDER_MISSING_AT_BROKER", "BROKER_ORDER_MISMATCH",
     "BROKER_ORDER_DUPLICATE", "POSITION_MISMATCH",
 })
 
@@ -516,6 +522,10 @@ def _check_entry_tree(order: dict, plan: EntryPlan) -> list[str]:
         problems.append("stop leg missing or looser than the signal stop")
     elif legs[0]["time_in_force"] != "GTC":
         problems.append("stop leg is not GTC")
+    elif (legs[0]["quantity"] != order["quantity"] if order["filled_quantity"] == 0
+          else legs[0]["quantity"] < order["filled_quantity"]):
+        # Before a fill the leg is sized to the parent; after one it must cover every filled share.
+        problems.append("stop leg does not cover the entry quantity")
     return problems
 
 
@@ -959,7 +969,16 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
     client_order_id, exit_order, exit_event = view.exit_orders[-1]
     ordinal = len(view.exit_orders)
     if exit_event["new_state"] == eb.STATE_PREVIEWED:
-        # Exit requested, SELL not yet submitted: take the stop down first.
+        # Exit requested, SELL not yet submitted. A partly filled entry whose BUY still works could buy more
+        # shares after its stop is taken down, so the BUY is cancelled and confirmed first, while the stop still
+        # rests; the exit waits until the broker confirms it.
+        if view.tree["broker_state"] in _WORKING:
+            observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=view.tree,
+                                           fingerprint=fingerprint)
+            if observed["broker_state"] not in _TERMINAL:
+                return {"exit": "WAITING_FOR_ENTRY_CANCEL", "entry_state": observed["broker_state"]}
+            view = _view(conn, runtime, book_id=book_id, plan=view.plan)
+        # Then take the stop down.
         for stop in list(view.stops):
             observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=stop, fingerprint=fingerprint)
             if observed["broker_state"] != "canceled":
@@ -987,11 +1006,33 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
                               reason=f"exit SELL ({exit_event['reason']})")
         exit_order = result["order"]
         if exit_order is None:
-            return _exit_failed(conn, lease, runtime, view, fingerprint=fingerprint, config=config, now=now,
-                                operator=operator, why=f"exit SELL not accepted ({result.get('error_code')})")
+            if result.get("error_code") == _DEFINITIVE_REJECT:
+                return _exit_failed(conn, lease, runtime, view, fingerprint=fingerprint, config=config, now=now,
+                                    operator=operator, why=f"exit SELL rejected ({_DEFINITIVE_REJECT})")
+            return _exit_outcome_unknown(conn, lease, view, client_order_id=client_order_id,
+                                         fingerprint=fingerprint, config=config, now=now,
+                                         why=f"exit SELL outcome unknown ({result.get('error_code')})")
     if exit_order is None:
+        # The SELL was submitted (or its submission's outcome is unknown) but the broker does not show it. It may
+        # have been accepted and not be visible yet, so a stop placed now could compete with a live SELL. Only
+        # once it has stayed invisible past the exit window, measured from our own submission checkpoint, is the
+        # broker's not-found taken as final and protection restored.
+        submitted = _submission_requested_at(conn, book_id, client_order_id, default=now)
+        window = timedelta(seconds=attached.exit_fill_timeout_seconds)
+        if now - submitted <= window:
+            return _exit_outcome_unknown(conn, lease, view, client_order_id=client_order_id,
+                                         fingerprint=fingerprint, config=config, now=now,
+                                         why="exit SELL is not visible at the broker yet")
+        # Close the attempt so later passes do not repeat this; a SELL that surfaces afterwards is a mismatch
+        # that reconciliation reports.
+        marker = {"book_id": book_id, "paper_order_intent_id": exit_event["paper_order_intent_id"],
+                  "quantity": exit_event["quantity"], "limit_price": exit_event["limit_price"],
+                  "_external_config_hash": config.config_hash}
+        _record_state(conn, lease, event_intent=marker, client_order_id=client_order_id,
+                      payload_hash=exit_event["payload_hash"], fingerprint=fingerprint, new_state=eb.STATE_CANCELLED,
+                      reason="exit SELL not found at the broker past the exit window", now=now, operator=operator)
         return _exit_failed(conn, lease, runtime, view, fingerprint=fingerprint, config=config, now=now,
-                            operator=operator, why="exit SELL is not visible at the broker")
+                            operator=operator, why="exit SELL still not visible at the broker after the exit window")
     _observe_child(conn, lease, plan=view.plan, client_order_id=client_order_id, order=exit_order,
                    fingerprint=fingerprint, config=config, now=now, operator=operator)
     state = exit_order["broker_state"]
@@ -1003,12 +1044,7 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
     if _in_regular_session(now):
         # The window runs on this process's clock: from our own submission
         # checkpoint (or the session open, for a SELL queued before it).
-        row = conn.execute(
-            "SELECT created_at FROM paper_external_order_events WHERE book_id = ? AND client_order_id = ? "
-            "AND new_state = ? ORDER BY rowid DESC LIMIT 1",
-            (book_id, client_order_id, eb.STATE_SUBMISSION_REQUESTED),
-        ).fetchone()
-        submitted = _parse_ts(row["created_at"]) if row else now
+        submitted = _submission_requested_at(conn, book_id, client_order_id, default=now)
         session_open = regular_session_open(_session_of(now)).astimezone(timezone.utc)
         started = max(submitted, session_open)
         if now - started > timedelta(seconds=attached.exit_fill_timeout_seconds):
@@ -1025,9 +1061,44 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
     return {"exit": "WORKING", "client_order_id": client_order_id}
 
 
+def _submission_requested_at(conn, book_id: str, client_order_id: str, *, default: datetime) -> datetime:
+    """Our own checkpoint for an order's submission (this process's clock), or `default` without one."""
+    row = conn.execute(
+        "SELECT created_at FROM paper_external_order_events WHERE book_id = ? AND client_order_id = ? "
+        "AND new_state = ? ORDER BY rowid DESC LIMIT 1",
+        (book_id, client_order_id, eb.STATE_SUBMISSION_REQUESTED),
+    ).fetchone()
+    return _parse_ts(row["created_at"]) if row else default
+
+
+def _exit_outcome_unknown(conn, lease, view: EntryView, *, client_order_id: str, fingerprint, config, now,
+                          why: str) -> dict:
+    """The exit SELL may be live at the broker: re-placing the stop now could leave two competing SELLs. Halt
+    new entries and leave the attempt open; the next pass looks the SELL up again (never resubmits)."""
+    book_id = view.plan.intent["book_id"]
+    details = {"why": why, "exit_client_order_id": client_order_id}
+    _critical(conn, config=config, book_id=book_id, intent=view.plan.intent, scope=view.plan.client_order_id,
+              fingerprint=fingerprint, status=STATUS_EXIT_OUTCOME_UNKNOWN, details=details, now=now, lease=lease)
+    _alert(conn, message=f"volatile_swing exit outcome unknown for {view.plan.intent['symbol']}: {why}; "
+                         "stop not re-placed while the SELL may be working",
+           context={"book_id": book_id, "entry": view.plan.client_order_id, **details}, now=now)
+    return {"exit": "EXIT_OUTCOME_UNKNOWN", **details}
+
+
 def _exit_failed(conn, lease, runtime, view: EntryView, *, fingerprint, config, now, operator, why: str) -> dict:
     book_id = view.plan.intent["book_id"]
     view = _view(conn, runtime, book_id=book_id, plan=view.plan)
+    # Never restore a stop beside an exit SELL that is still working: cancel and confirm it first.
+    for exit_client_id, exit_order, _event in view.exit_orders:
+        if exit_order is None or exit_order["broker_state"] not in _WORKING:
+            continue
+        observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=exit_order,
+                                       fingerprint=fingerprint)
+        _observe_child(conn, lease, plan=view.plan, client_order_id=exit_client_id, order=observed,
+                       fingerprint=fingerprint, config=config, now=now, operator=operator)
+        if observed["broker_state"] not in _TERMINAL:
+            return {"exit": "WAITING_FOR_EXIT_CANCEL", "exit_client_order_id": exit_client_id}
+        view = _view(conn, runtime, book_id=book_id, plan=view.plan)
     held = min(view.held, _broker_position(runtime, book_id, view.plan.intent["symbol"]))
     uncovered = held - view.covered
     restop = None
@@ -1096,7 +1167,13 @@ def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, n
     attached = config.external_broker.attached_orders
     event_intent = _event_intent(plan.intent, quantity=plan.quantity, price=str(plan.limit_price), config=config)
     view = _view(conn, runtime, book_id=book_id, plan=plan)
-    record_broker_fills(conn, lease, view=view, fingerprint=fingerprint, now=now)
+    untimed: list[dict] = []
+    record_broker_fills(conn, lease, view=view, fingerprint=fingerprint, now=now, unrecoverable=untimed)
+    if untimed:
+        # Entries halt until reconciliation passes; this entry's stop, coverage and exit are still managed below.
+        _critical(conn, config=config, book_id=book_id, intent=plan.intent, scope=plan.client_order_id,
+                  fingerprint=fingerprint, status=STATUS_FILL_TIME_UNRECOVERABLE,
+                  details={"orders": untimed[:5]}, now=now, lease=lease)
     observed = _apply_entry_observation(conn, lease, plan=plan, event_intent=event_intent, order=view.tree,
                                         runtime=runtime, fingerprint=fingerprint, config=config, now=now,
                                         operator=operator)
@@ -1370,7 +1447,13 @@ def _check_entry(conn, lease, runtime, check: _EntryCheck, *, config, strategy_c
         check.problems.append("entry outcome still unknown")
         check.status = "AMBIGUOUS_SUBMISSION"
     view = _view(conn, runtime, book_id=book_id, plan=plan)
-    record_broker_fills(conn, lease, view=view, fingerprint=fingerprint, now=now)
+    untimed: list[dict] = []
+    record_broker_fills(conn, lease, view=view, fingerprint=fingerprint, now=now, unrecoverable=untimed)
+    if untimed:
+        check.problems.append(
+            f"{len(untimed)} broker fill increment(s) no longer show their execution time; not recorded"
+        )
+        check.status = STATUS_FILL_TIME_UNRECOVERABLE
     check.held, check.covered = view.held, view.covered
     if view.held < 0:
         check.problems.append("the entry sold more than it bought")
@@ -1421,14 +1504,38 @@ def _passing(conn, *, config, book_id: str, scope: str, intent_id: str | None, f
 # ---------------------------------------------------------------------------
 
 
-def record_broker_fills(conn, lease, *, view: EntryView, fingerprint: str, now: datetime) -> list[dict]:
+def _fill_time(order: dict) -> datetime | None:
+    """When an order's newest fill increment executed, or None when the order no longer shows it.
+
+    The broker's `filled_at` (set once the order is filled) is authoritative. A still-working order's
+    `updated_at` moves with each fill, so it stands for the latest one. An order that ended unfilled or partly
+    filled (cancelled, expired, replaced) moved `updated_at` at that end, which may be a later session than
+    its executions: that time is used only when the order was submitted on the same market date it ended, so
+    every execution fell on that date."""
+    if order.get("filled_at"):
+        return _parse_ts(order["filled_at"])
+    updated = _parse_ts(order["updated_at"])
+    if order["broker_state"] in _WORKING:
+        return updated
+    if _session_of(_parse_ts(order["submitted_at"])) == _session_of(updated):
+        return updated
+    return None
+
+
+def record_broker_fills(
+    conn, lease, *, view: EntryView, fingerprint: str, now: datetime, unrecoverable: list[dict] | None = None,
+) -> list[dict]:
     """Append each new broker fill of an entry's orders (the BUY parent, its
     stop legs, re-placed stops, exits and correctives) to
     `paper_external_broker_fills`, keyed to the entry's intent. Alpaca
     reports cumulative quantity and average price per order; each new row is
     the increment since the last recorded one (idempotent: the row id is the
     order id and its cumulative quantity). This is the evidence the D19 soak
-    report reads; the local simulated ledger is not changed here."""
+    report reads; the local simulated ledger is not changed here.
+
+    Fill times come from `_fill_time`. An increment whose execution time the broker no longer shows is not
+    recorded with a guessed time (the soak report would date it to the wrong session): it is appended to
+    `unrecoverable` for the caller to record as a critical reconciliation, and the pass goes on."""
     plan = view.plan
     book_id = plan.intent["book_id"]
     orders: dict[str, dict] = {view.tree["broker_order_id"]: view.tree}
@@ -1452,9 +1559,16 @@ def record_broker_fills(conn, lease, *, view: EntryView, fingerprint: str, now: 
         if price <= 0:
             raise eb.ExternalPaperError("FILL_PRICE_INVALID", "cumulative broker fill notional did not advance")
         try:
-            filled_at = _parse_ts(order["updated_at"])
+            filled_at = _fill_time(order)
         except (ValueError, eb.ExternalPaperError):
-            filled_at = now
+            filled_at = None
+        if filled_at is None:
+            if unrecoverable is not None:
+                unrecoverable.append({
+                    "broker_order_id": broker_order_id, "client_order_id": order["client_order_id"],
+                    "broker_state": order["broker_state"], "unrecorded_quantity": str(delta),
+                })
+            continue
         record = {
             "external_fill_id": eb._digest("pebf_", [book_id, "attached", broker_order_id, cumulative], 40),
             "book_id": book_id, "paper_order_intent_id": plan.intent["paper_order_intent_id"],

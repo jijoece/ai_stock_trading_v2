@@ -44,7 +44,7 @@ _ORDER_FIELDS = frozenset({
     "broker_order_id", "client_order_id", "parent_broker_order_id", "order_class", "order_type",
     "symbol", "side", "quantity", "filled_quantity", "average_fill_price", "limit_price", "stop_price",
     "time_in_force", "status", "broker_state", "submitted_at", "updated_at", "replaces", "replaced_by",
-    "legs",
+    "filled_at", "legs",
 })
 _ENVELOPE_FIELDS = frozenset({"provider", "environment", "book_id", "account_fingerprint"})
 
@@ -107,6 +107,7 @@ def parse_attached_order(raw: object, *, is_leg: bool = False) -> dict:
         "updated_at": _text(raw["updated_at"], "updated_at"),
         "replaces": _text(raw["replaces"], "replaces", optional=True),
         "replaced_by": _text(raw["replaced_by"], "replaced_by", optional=True),
+        "filled_at": _text(raw["filled_at"], "filled_at", optional=True),
         "legs": [],
     }
     if filled > 0 and order["average_fill_price"] is None:

@@ -392,6 +392,9 @@ class AttachedOrderPayload:
     replaces: str | None = None
     replaced_by: str | None = None
     legs: tuple["AttachedOrderPayload", ...] = ()
+    # The broker's own fill time (Alpaca `filled_at`), set once the order is filled. `updated_at` also moves on
+    # a cancel or replace, so it is not an execution time for an order that ended unfilled or partly filled.
+    filled_at: str | None = None
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
@@ -411,6 +414,8 @@ class AttachedOrderPayload:
         set_(self, "side", normalize_side(self.side, "attached order side"))
         set_(self, "submitted_at", normalize_timestamp_string(self.submitted_at, "attached order submitted_at"))
         set_(self, "updated_at", normalize_timestamp_string(self.updated_at, "attached order updated_at"))
+        if self.filled_at is not None:
+            set_(self, "filled_at", normalize_timestamp_string(self.filled_at, "attached order filled_at"))
         set_(self, "legs", tuple(self.legs))
 
         _require(bool(self.broker_order_id), "attached order broker_order_id is required")
@@ -461,7 +466,7 @@ class AttachedOrderPayload:
             "stop_price": self.stop_price, "time_in_force": self.time_in_force,
             "status": self.status, "broker_state": self.broker_state,
             "submitted_at": self.submitted_at, "updated_at": self.updated_at,
-            "replaces": self.replaces, "replaced_by": self.replaced_by,
+            "replaces": self.replaces, "replaced_by": self.replaced_by, "filled_at": self.filled_at,
             "legs": [leg.to_dict() for leg in self.legs],
         }
 
@@ -476,6 +481,17 @@ class StopReplaceResult:
 
 
 # --- shared gateway-side checks ---------------------------------------------
+
+
+def leg_protects_parent(parent: AttachedOrderPayload, leg: AttachedOrderPayload) -> bool:
+    """A read-back stop leg protects its OTO parent only if it rests GTC and covers it: the parent's whole
+    quantity before any fill (Alpaca sizes a leg to its parent), and at least every filled share after one.
+    A DAY or undersized leg would leave a filled position partly or entirely unprotected across the close."""
+    if leg.time_in_force != "GTC":
+        return False
+    if parent.filled_quantity == 0:
+        return leg.quantity == parent.quantity
+    return leg.quantity >= parent.filled_quantity
 
 
 def check_oto_matches(existing: AttachedOrderPayload, request: OtoOrderRequest) -> None:

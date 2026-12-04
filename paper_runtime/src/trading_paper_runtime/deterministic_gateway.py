@@ -83,6 +83,7 @@ class _AttachedOrder:
     replaces: str | None = None
     replaced_by: str | None = None
     leg_ids: list[str] = field(default_factory=list)
+    filled_at: str | None = None  # like Alpaca: set when the order becomes fully filled
 
 
 @dataclass
@@ -340,7 +341,7 @@ class DeterministicBrokerGateway:
             stop_price=order.stop_price, time_in_force=order.time_in_force,
             status=_map_status(order.state), broker_state=order.state,
             submitted_at=order.submitted_at, updated_at=order.updated_at,
-            replaces=order.replaces, replaced_by=order.replaced_by, legs=legs,
+            replaces=order.replaces, replaced_by=order.replaced_by, legs=legs, filled_at=order.filled_at,
         )
 
     def _legacy_snapshot(self, order: _AttachedOrder) -> OrderSnapshotPayload:
@@ -447,6 +448,8 @@ class DeterministicBrokerGateway:
         order.average_fill_price = str((previous_cost + fill_price * quantity) / order.filled_quantity)
         order.state = "filled" if order.filled_quantity == order.quantity else "partially_filled"
         order.updated_at = self._tick()
+        if order.state == "filled":
+            order.filled_at = order.updated_at
         self._apply_position(order.symbol, order.side, quantity, str(fill_price))
         self._fills.setdefault(order.client_order_id, []).append(FillPayload(
             fill_id=f"det-fill-{order.broker_order_id}-{order.filled_quantity}",

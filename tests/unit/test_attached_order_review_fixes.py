@@ -1,0 +1,288 @@
+"""PR 47 review fixes in the volatile_swing attached-order path: exits with an unknown outcome, exits of a
+partly filled entry, fill times of orders that ended unfilled, and OTO read-backs whose stop leg does not
+protect the entry. In process against the deterministic gateway; no network or credentials."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+from tests.unit.test_attached_order_manager import (
+    IN_SESSION,
+    ChildError,
+    Harness,
+    seed_intent,
+)
+from trading_paper_runtime.attached_orders import leg_protects_parent
+from trading_research.paper_books import attached_order_manager as manager
+from trading_research.storage.shadow_alerts_repositories import list_alerts
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    harness = Harness(tmp_path, monkeypatch)
+    seed_intent(harness.conn)
+    yield harness
+    harness.conn.close()
+
+
+def _filled(h):
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+
+
+def _hide_exits(h, monkeypatch):
+    """The broker accepted the exit SELL but a lookup by client id does not show it yet."""
+    state = {"hidden": True}
+    real = h.client.get_order_with_legs
+
+    def lookup(book_id, *, client_order_id=None, broker_order_id=None):
+        if state["hidden"] and client_order_id is not None and "-x-" in client_order_id:
+            return None
+        return real(book_id, client_order_id=client_order_id, broker_order_id=broker_order_id)
+
+    monkeypatch.setattr(h.client, "get_order_with_legs", lookup)
+    return state
+
+
+def _working_stops(h):
+    return [o for o in h.orders("STOP") if o.state in ("new", "accepted", "held")]
+
+
+# ---- exit whose outcome is unknown ------------------------------------------------------------------
+
+
+def test_an_accepted_but_invisible_exit_is_not_re_stopped(h, monkeypatch):
+    _filled(h)
+    visibility = _hide_exits(h, monkeypatch)
+    h.gateway.inject_fault("submit_exit", "timeout_after")
+    result = h.exit()
+    assert result["exit"] == "EXIT_OUTCOME_UNKNOWN"
+    (sell,) = h.orders("MARKET")
+    assert sell.state == "new"                      # the SELL is live at the broker
+    assert _working_stops(h) == []                  # and no stop competes with it
+    assert h.blocked()
+    assert list_alerts(h.conn, severity="CRITICAL", unresolved_only=True, limit=5)
+
+    visibility["hidden"] = False                    # it becomes visible on a later pass
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "WORKING" and _working_stops(h) == []
+    h.gateway.fill_attached(sell.broker_order_id, quantity=1, price="51.00")
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "FILLED"
+    assert _working_stops(h) == []
+
+
+def test_an_exit_still_invisible_after_the_window_restores_the_stop_once(h, monkeypatch):
+    _filled(h)
+    h.gateway.inject_fault("submit_exit", "timeout_before")   # the broker never received it
+    assert h.exit()["exit"] == "EXIT_OUTCOME_UNKNOWN"
+    assert h.orders("MARKET") == [] and _working_stops(h) == []
+
+    h.clock.now = IN_SESSION + timedelta(minutes=2)            # inside the 300 s window: still waiting
+    assert h.manage()["results"][0]["exit"] == "EXIT_OUTCOME_UNKNOWN"
+    assert _working_stops(h) == []
+
+    h.clock.now = IN_SESSION + timedelta(minutes=10)           # past it: not-found is final
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "FAILED_STOP_REPLACED"
+    (restop,) = _working_stops(h)
+    assert (restop.stop_price, restop.quantity, restop.time_in_force) == ("45.01", 1, "GTC")
+    h.manage()                                                  # the attempt is closed: no second stop
+    assert len(_working_stops(h)) == 1
+
+
+def test_a_definitively_rejected_exit_still_restores_the_stop_at_once(h):
+    _filled(h)
+    h.gateway.inject_fault("submit_exit", "reject")
+    assert h.exit()["exit"] == "FAILED_STOP_REPLACED"
+    assert len(_working_stops(h)) == 1
+
+
+def test_restoring_protection_first_cancels_an_exit_sell_that_surfaces_late(h, monkeypatch):
+    _filled(h)
+    visibility = _hide_exits(h, monkeypatch)
+    h.gateway.inject_fault("submit_exit", "timeout_after")     # accepted, but invisible to lookups
+    assert h.exit()["exit"] == "EXIT_OUTCOME_UNKNOWN"
+    (sell,) = h.orders("MARKET")
+    real_failed = manager._exit_failed
+
+    def surfaces_now(*args, **kwargs):
+        visibility["hidden"] = False                           # visible when protection is about to be restored
+        return real_failed(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_exit_failed", surfaces_now)
+    h.clock.now = IN_SESSION + timedelta(minutes=10)
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "FAILED_STOP_REPLACED"
+    assert sell.state == "canceled"                            # cancelled and confirmed before the stop
+    assert len(_working_stops(h)) == 1
+
+
+def test_no_stop_is_restored_while_the_late_exit_cancel_is_unconfirmed(h, monkeypatch):
+    _filled(h)
+    visibility = _hide_exits(h, monkeypatch)
+    h.gateway.inject_fault("submit_exit", "timeout_after")
+    h.exit()
+    (sell,) = h.orders("MARKET")
+    real_failed = manager._exit_failed
+
+    def surfaces_now(*args, **kwargs):
+        visibility["hidden"] = False
+        h.gateway.inject_fault("cancel", "reject")             # the broker refuses the SELL's cancel
+        return real_failed(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_exit_failed", surfaces_now)
+    h.clock.now = IN_SESSION + timedelta(minutes=10)
+    h.manage()
+    assert sell.state == "new"
+    assert _working_stops(h) == []                             # never a stop beside a working SELL
+
+
+# ---- exit of a partly filled multi-share entry ------------------------------------------------------
+
+
+def test_exit_cancels_a_partly_filled_entry_before_its_stop(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+    h.manage()
+    result = h.exit()
+    assert parent.state == "canceled"                          # no more shares can be bought
+    assert result["exit"] == "WORKING"
+    (sell,) = h.orders("MARKET")
+    assert sell.quantity == 1
+    with pytest.raises(ChildError):                            # the remainder can no longer fill
+        h.gateway.fill_attached(parent.broker_order_id, quantity=2, price="50.00")
+    h.gateway.fill_attached(sell.broker_order_id, quantity=1, price="51.00")
+    assert h.exit()["exit"] == "FILLED"
+    (managed,) = h.manage()["results"]
+    assert managed["held"] == 0
+
+
+def test_exit_waits_while_the_entry_cancel_is_unconfirmed_and_keeps_the_stop(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+    h.manage()
+    h.gateway.inject_fault("cancel", "reject")
+    result = h.exit()
+    assert result == {"exit": "WAITING_FOR_ENTRY_CANCEL", "entry_state": "partially_filled"}
+    assert h.orders("MARKET") == []
+    assert [o.state for o in h.orders("STOP")] == ["new"]      # the stop still rests
+
+
+# ---- fill times -------------------------------------------------------------------------------------
+
+
+def _fills(h):
+    return h.conn.execute(
+        "SELECT broker_order_id, quantity, filled_at FROM paper_external_broker_fills ORDER BY rowid"
+    ).fetchall()
+
+
+def test_a_filled_order_is_dated_by_the_broker_fill_time(h):
+    _filled(h)
+    h.manage()
+    (row,) = _fills(h)
+    assert row["filled_at"] == manager._parse_ts(h.parent().filled_at).isoformat()
+
+
+def test_a_partial_fill_on_an_order_cancelled_on_a_later_session_is_not_dated_to_the_cancel(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="50.00")   # session 0, not yet recorded
+    h.gateway.close_session()
+    h.gateway.cancel_attached_order(parent.broker_order_id)                     # ends on session 1
+    assert parent.filled_at is None and parent.state == "canceled"
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    h.manage()
+    assert [row for row in _fills(h) if row["broker_order_id"] == parent.broker_order_id] == []
+    assert h.blocked()
+    statuses = {row["status"] for row in h.conn.execute("SELECT status FROM paper_external_reconciliations")}
+    assert manager.STATUS_FILL_TIME_UNRECOVERABLE in statuses
+    assert manager.reconcile_attached_orders(h.conn, **h.kwargs())["consistent"] is False
+
+
+def test_an_order_that_ended_on_its_submission_date_keeps_its_end_time(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="50.00")
+    h.gateway.cancel_attached_order(parent.broker_order_id)                     # same session
+    h.clock.now = IN_SESSION
+    h.manage()
+    rows = [row for row in _fills(h) if row["broker_order_id"] == parent.broker_order_id]
+    assert len(rows) == 1 and rows[0]["quantity"] == "1"
+
+
+# ---- OTO read-back must show a protecting leg ------------------------------------------------------
+
+
+class _Order:
+    def __init__(self, quantity, filled, tif="GTC"):
+        self.quantity, self.filled_quantity, self.time_in_force = quantity, filled, tif
+
+
+@pytest.mark.parametrize("parent, leg, protects", [
+    ((3, 0), (3, 0, "GTC"), True),
+    ((3, 0), (3, 0, "DAY"), False),      # a DAY stop does not survive the close
+    ((3, 0), (1, 0, "GTC"), False),      # undersized before any fill
+    ((3, 2), (2, 0, "GTC"), True),       # covers every filled share
+    ((3, 2), (1, 0, "GTC"), False),      # leaves a filled share unprotected
+])
+def test_leg_protects_parent(parent, leg, protects):
+    assert leg_protects_parent(_Order(*parent), _Order(leg[0], leg[1], leg[2])) is protects
+
+
+def _tamper_leg(h, monkeypatch, **fields):
+    real = h.gateway.submit_oto_order
+
+    def tampered(request):
+        real(request)
+        for leg_id in h.parent().leg_ids:
+            for name, value in fields.items():
+                setattr(h.gateway._attached[leg_id], name, value)
+        return h.gateway._payload(h.parent())
+
+    monkeypatch.setattr(h.gateway, "submit_oto_order", tampered)
+
+
+def test_an_oto_read_back_with_a_day_leg_is_not_acknowledged(h, monkeypatch):
+    _tamper_leg(h, monkeypatch, time_in_force="DAY")
+    result = h.submit()
+    # The runtime reports the outcome unknown; the manager's lookup then refuses the tree.
+    assert result["status"] == "MISMATCH" and "stop leg is not GTC" in result["problems"]
+
+
+def test_an_oto_read_back_with_an_undersized_leg_is_not_acknowledged(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    _tamper_leg(h, monkeypatch, quantity=1)
+    result = h.submit()
+    assert result["status"] == "MISMATCH"
+    assert "stop leg does not cover the entry quantity" in result["problems"]
+
+
+def test_manager_tree_check_flags_an_undersized_leg():
+    plan = manager.EntryPlan(
+        intent={"symbol": "VOLA"}, client_order_id="c", payload_hash="h", quantity=3,
+        limit_price=manager.Decimal("50.12"), stop_price=manager.Decimal("45.01"),
+        signal_session=None, entry_session=None, last_valid_session=None,  # type: ignore[arg-type]
+    )
+    leg = {"broker_state": "new", "stop_price": "45.01", "time_in_force": "GTC", "quantity": 1,
+           "filled_quantity": 0}
+    order = {"client_order_id": "c", "order_class": "OTO", "order_type": "LIMIT", "side": "BUY",
+             "time_in_force": "GTC", "symbol": "VOLA", "quantity": 3, "filled_quantity": 0,
+             "limit_price": "50.12", "legs": [leg]}
+    assert "stop leg does not cover the entry quantity" in manager._check_entry_tree(order, plan)
+    assert manager._check_entry_tree({**order, "legs": [{**leg, "quantity": 3}]}, plan) == []

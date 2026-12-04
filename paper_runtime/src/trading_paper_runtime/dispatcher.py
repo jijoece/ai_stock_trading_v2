@@ -16,6 +16,7 @@ from . import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, RUNTIME_VERSION, SUPPOR
 from .attached_orders import (
     ATTACHED_ORDERS_CAPABILITY,
     AttachedOrderPayload,
+    leg_protects_parent,
     parse_exit_request,
     parse_oto_request,
     parse_stop_replace_request,
@@ -292,16 +293,17 @@ class Dispatcher:
         fingerprint = self._require_fingerprint(payload)
         order = gateway.submit_oto_order(request)
         # Broker truth must show the protective leg. An entry read back
-        # without exactly one stop SELL leg for the full quantity is not an
+        # without exactly one GTC stop SELL leg covering the order is not an
         # acknowledged OTO: report it as unknown so the caller reconciles
         # through GET_ORDER_WITH_LEGS rather than assuming a stop exists.
         legs = [leg for leg in order.legs if leg.broker_state != "replaced"]
         if (order.order_class != "OTO" or len(legs) != 1 or legs[0].stop_price is None
-                or order.client_order_id != request.client_order_id):
+                or order.client_order_id != request.client_order_id
+                or not leg_protects_parent(order, legs[0])):
             raise RuntimeOperationError(
                 ErrorCode.SUBMISSION_UNKNOWN,
-                "OTO read-back does not show exactly one stop SELL leg; reconcile with GET_ORDER_WITH_LEGS "
-                "before any further action — do not resubmit",
+                "OTO read-back does not show exactly one GTC stop SELL leg covering the order; reconcile with "
+                "GET_ORDER_WITH_LEGS before any further action — do not resubmit",
                 retryable=False,
             )
         return self._attached_response(request.book_id, fingerprint, order=order)
