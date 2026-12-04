@@ -13,7 +13,8 @@ revision, reserve/commit) under its own document schemas, and adds:
 3. `select_winners`: per setup, the best in-sample Sharpe among configurations with at least 100 trades;
    no qualifying configuration means "no winner" and no freeze template;
 4. a frozen-parameters file that the out-of-sample run reads only if it is committed and unmodified, bound by
-   SHA-256 to the snapshot, the asset and earnings CSVs, the non-grid strategy configuration and the symbol set;
+   SHA-256 to the snapshot (split-adjusted, plus its unadjusted companion that the universe screen's price and
+   dollar-volume rules read), the asset and earnings CSVs, the non-grid strategy configuration and the symbol set;
 5. `run_out_of_sample`: the single out-of-sample run per setup, guarded by the ledger (a committed setup is
    refused, even for an identical run; a pending one only completes identically).
 
@@ -67,6 +68,8 @@ from .volatile_swing_baselines import (
 from .volatile_swing_report import (
     DEFAULT_RANDOM_RUNS,
     DEFAULT_RANDOM_SEED,
+    PRICE_BASIS_ADJUSTMENT,
+    price_basis_snapshot_path,
     _trading_sessions,
     render_json,
     render_markdown,
@@ -98,7 +101,8 @@ DEFAULT_UNIVERSE_OPTIONS: dict[str, Any] = {
     "min_history": 220, "top_fraction": Decimal("0.20"),
 }
 BINDING_KEYS = (
-    "snapshot_hash", "assets_csv_sha256", "earnings_csv_sha256", "strategy_config_sha256", "symbols_sha256",
+    "snapshot_hash", "price_snapshot_hash", "assets_csv_sha256", "earnings_csv_sha256", "strategy_config_sha256",
+    "symbols_sha256",
 )
 BENCHMARK = "SPY"
 
@@ -366,12 +370,18 @@ def _load_snapshot(
     *, data_source: str, snapshot_path: Path | str | None, symbols: Sequence[str] | None, benchmark: str,
     start: date, end: date, env: Mapping[str, str] | None, now: datetime, delisted: Collection[str] = (),
 ):
-    """Read the local snapshot. Sweep and out-of-sample runs never fetch: an alpaca snapshot must already exist
-    (the operator's `fetch` step creates it). `delisted` (the export's inactive symbols) are exempt from the
-    last-session check, as in the fetch. Returns (snapshot, universe symbol names)."""
+    """Read the local snapshot and its unadjusted companion. Sweep and out-of-sample runs never fetch: an alpaca
+    snapshot pair must already exist (the operator's `fetch` step creates both). `delisted` (the export's
+    inactive symbols) are exempt from the last-session check, as in the fetch. Returns (split-adjusted snapshot,
+    unadjusted snapshot for the universe screen's price rules, universe symbol names)."""
     path = Path(snapshot_path) if snapshot_path is not None else None
+    price_path = price_basis_snapshot_path(path)
     if (data_source == "alpaca" or symbols is None) and (path is None or not path.exists()):
         raise Step7Error("SNAPSHOT_MISSING", "the snapshot file does not exist; run the fetch step first")
+    if data_source == "alpaca" and (price_path is None or not price_path.exists()):
+        raise Step7Error(
+            "SNAPSHOT_MISSING", f"the unadjusted snapshot {price_path} does not exist; run the fetch step first",
+        )
     if symbols is None:
         assert path is not None
         names = tuple(sorted(s for s in read_snapshot(path).symbols if s != benchmark))
@@ -379,20 +389,23 @@ def _load_snapshot(
         names = tuple(sorted({s.strip().upper() for s in symbols if s.strip()} - {benchmark}))
     if not names:
         raise Step7Error("INVALID_ARGUMENT", "no universe symbols")
-    snapshot = acquire_snapshot(
-        data_source=data_source, snapshot_path=path, symbols=tuple(sorted({*names, benchmark})), start=start,
-        end=end, adjustment="split", env=env, now=now, delisted=delisted,
+    common: dict[str, Any] = dict(
+        data_source=data_source, symbols=tuple(sorted({*names, benchmark})), start=start, end=end, env=env,
+        now=now, delisted=delisted,
     )
-    return snapshot, names
+    snapshot = acquire_snapshot(snapshot_path=path, adjustment="split", **common)
+    price_snapshot = acquire_snapshot(snapshot_path=price_path, adjustment=PRICE_BASIS_ADJUSTMENT, **common)
+    return snapshot, price_snapshot, names
 
 
 def _bindings(
-    *, base: VolatileSwingConfig, snapshot, names: Sequence[str], asset_meta_path: Path | str,
+    *, base: VolatileSwingConfig, snapshot, price_snapshot, names: Sequence[str], asset_meta_path: Path | str,
     earnings_csv_path: Path | str, initial_cash: Decimal, universe_options: Mapping[str, Any] | None,
     screening_config_path: Path | str | None,
 ) -> dict[str, str]:
     return {
         "snapshot_hash": snapshot.content_hash,
+        "price_snapshot_hash": price_snapshot.content_hash,
         "assets_csv_sha256": file_sha256(Path(asset_meta_path)),
         "earnings_csv_sha256": file_sha256(Path(earnings_csv_path)),
         "strategy_config_sha256": strategy_config_sha256(
@@ -433,27 +446,36 @@ def run_in_sample_sweep(
     benchmark = benchmark.strip().upper()
     options = _universe_options(universe_options)
     asset_meta = load_asset_meta(asset_meta_path)
-    snapshot, names = _load_snapshot(
+    snapshot, price_snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=in_start, end=in_end, env=env, now=now or datetime.now(timezone.utc),
         delisted=early_end_exempt_symbols(asset_meta),
     )
-    if freeze_date is not None and snapshot.end < freeze_date:
-        raise Step7Error(
-            "SNAPSHOT_COVERAGE", f"the snapshot ends {snapshot.end}, before the freeze date {freeze_date}",
-        )
+    for loaded in (snapshot, price_snapshot):
+        if freeze_date is not None and loaded.end < freeze_date:
+            raise Step7Error(
+                "SNAPSHOT_COVERAGE",
+                f"the {loaded.adjustment} snapshot ends {loaded.end}, before the freeze date {freeze_date}",
+            )
     provider = _WindowedProvider(AlpacaHistoricalDataProvider(snapshot), in_end)
+    price_provider = _WindowedProvider(AlpacaHistoricalDataProvider(price_snapshot), in_end)
     end_of_data = datetime.combine(in_end, time(23, 59, 59), tzinfo=timezone.utc)
     bars: dict[str, tuple[HistoricalBar, ...]] = {}
+    price_bars: dict[str, tuple[HistoricalBar, ...]] = {}
     for symbol in sorted({*names, benchmark}):
         found = provider.bars(symbol=symbol, start=snapshot.fetch_start, end=in_end, as_of=end_of_data)
         if found:
             bars[symbol] = found
+        found = price_provider.bars(symbol=symbol, start=price_snapshot.fetch_start, end=in_end, as_of=end_of_data)
+        if found and symbol != benchmark:
+            price_bars[symbol] = found
     if benchmark not in bars:
         raise BacktestError(f"no bars for benchmark {benchmark}")
     earnings, covered = load_earnings_dates(earnings_csv_path)
     stock_bars = {s: b for s, b in bars.items() if s != benchmark}
-    universe = screen_universe(_trading_sessions(in_start, in_end), stock_bars, asset_meta, **options)
+    universe = screen_universe(
+        _trading_sessions(in_start, in_end), stock_bars, asset_meta, price_bars_by_symbol=price_bars, **options,
+    )
     screening_config = load_screening_config(screening_config_path)
     rows: list[dict[str, Any]] = []
     for config_id in GRID_IDS:
@@ -467,7 +489,7 @@ def run_in_sample_sweep(
         row.pop("exit_reasons", None)
         rows.append({"config_id": config_id, "setup": setup_of_grid_id(config_id), **row})
     bindings = _bindings(
-        base=base, snapshot=snapshot, names=names, asset_meta_path=asset_meta_path,
+        base=base, snapshot=snapshot, price_snapshot=price_snapshot, names=names, asset_meta_path=asset_meta_path,
         earnings_csv_path=earnings_csv_path, initial_cash=initial_cash, universe_options=options,
         screening_config_path=screening_config_path,
     )
@@ -488,6 +510,7 @@ class FrozenParameters:
     sha256: str
     commit: str
     snapshot_hash: str
+    price_snapshot_hash: str
     assets_csv_sha256: str
     earnings_csv_sha256: str
     strategy_config_sha256: str
@@ -551,7 +574,8 @@ def load_frozen_parameters(path: Path | str, *, require_committed: bool = True) 
     commit = committed_revision(path) if require_committed else "uncommitted"
     return FrozenParameters(
         path=path, sha256=hashlib.sha256(raw).hexdigest(), commit=commit,
-        snapshot_hash=doc["snapshot_hash"], assets_csv_sha256=doc["assets_csv_sha256"],
+        snapshot_hash=doc["snapshot_hash"], price_snapshot_hash=doc["price_snapshot_hash"],
+        assets_csv_sha256=doc["assets_csv_sha256"],
         earnings_csv_sha256=doc["earnings_csv_sha256"], strategy_config_sha256=doc["strategy_config_sha256"],
         symbols_sha256=doc["symbols_sha256"], in_sample=in_sample, out_of_sample=out_of_sample, setups=setups,
     )
@@ -636,17 +660,19 @@ def run_out_of_sample(
     benchmark = benchmark.strip().upper()
     options = _universe_options(universe_options)
     oos_start, oos_end = frozen.out_of_sample
-    snapshot, names = _load_snapshot(
+    snapshot, price_snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=frozen.in_sample[0], end=oos_end, env=env, now=now or datetime.now(timezone.utc),
         delisted=early_end_exempt_symbols(load_asset_meta(asset_meta_path)),
     )
     bindings = _bindings(
-        base=base, snapshot=snapshot, names=names, asset_meta_path=asset_meta_path,
+        base=base, snapshot=snapshot, price_snapshot=price_snapshot, names=names, asset_meta_path=asset_meta_path,
         earnings_csv_path=earnings_csv_path, initial_cash=initial_cash, universe_options=options,
         screening_config_path=screening_config_path,
     )
     _require_match("snapshot", bindings["snapshot_hash"], frozen.snapshot_hash, "refetching would change the data")
+    _require_match("unadjusted price snapshot", bindings["price_snapshot_hash"], frozen.price_snapshot_hash,
+                   "the universe screen's price rules would read different data")
     _require_match("asset export (assets CSV SHA-256)", bindings["assets_csv_sha256"], frozen.assets_csv_sha256,
                    "the universe would change")
     _require_match("earnings CSV SHA-256", bindings["earnings_csv_sha256"], frozen.earnings_csv_sha256,
@@ -783,22 +809,32 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             return 0
         if args.command == "fetch":
             snapshot_path = Path(args.snapshot)
-            if snapshot_path.exists():
-                return _err("SNAPSHOT_EXISTS", f"{snapshot_path} already exists; fetch never overwrites a snapshot")
+            price_path = price_basis_snapshot_path(snapshot_path)
+            assert price_path is not None
+            for target in (snapshot_path, price_path):
+                if target.exists():
+                    return _err("SNAPSHOT_EXISTS", f"{target} already exists; fetch never overwrites a snapshot")
             if args.freeze_date < OOS_START:
                 return _err("INVALID_ARGUMENT", f"--freeze-date must be on or after {OOS_START}")
             benchmark = args.benchmark.strip().upper()
             asset_meta = load_asset_meta(args.assets_csv)
             names = candidate_symbols(asset_meta)
-            snapshot = acquire_snapshot(
-                data_source="alpaca", snapshot_path=snapshot_path, symbols=tuple(sorted({*names, benchmark})),
-                start=args.start, end=args.freeze_date, adjustment="split", env=env,
-                now=datetime.now(timezone.utc), delisted=early_end_exempt_symbols(asset_meta), feed=args.feed,
+            fetch_args: dict[str, Any] = dict(
+                data_source="alpaca", symbols=tuple(sorted({*names, benchmark})), start=args.start,
+                end=args.freeze_date, env=env, now=datetime.now(timezone.utc),
+                delisted=early_end_exempt_symbols(asset_meta), feed=args.feed,
+            )
+            # The split-adjusted bars drive signals and returns; the unadjusted companion is what the universe
+            # screen's price and dollar-volume rules read (no later split may rescale an earlier session).
+            snapshot = acquire_snapshot(snapshot_path=snapshot_path, adjustment="split", **fetch_args)
+            price_snapshot = acquire_snapshot(
+                snapshot_path=price_path, adjustment=PRICE_BASIS_ADJUSTMENT, **fetch_args,
             )
             print(json.dumps({
                 "snapshot": str(snapshot_path), "snapshot_hash": snapshot.content_hash, "feed": args.feed,
                 "symbols": len(snapshot.symbols), "fetch_start": snapshot.fetch_start.isoformat(),
-                "end": snapshot.end.isoformat(),
+                "end": snapshot.end.isoformat(), "price_snapshot": str(price_path),
+                "price_snapshot_hash": price_snapshot.content_hash,
             }, indent=2, sort_keys=True))
             return 0
         common: dict[str, Any] = dict(

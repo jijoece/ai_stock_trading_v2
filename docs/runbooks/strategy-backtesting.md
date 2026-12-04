@@ -290,6 +290,15 @@ only IEX's share of volume, which would cut the in-sample window short and shrin
 dollar-volume figure the universe screen reads. The free plan refuses only recent SIP data,
 and the freeze date is already closed.
 
+The fetch writes two files: the split-adjusted snapshot (`--snapshot`), which drives
+signals and returns, and its unadjusted companion beside it (`<name>.raw.json`, here
+`volatile-swing.snapshot.raw.json`). The universe screen's `$10` close and dollar-volume
+rules read only the companion, so a split after a session cannot change that session's
+eligibility. For example, a stock at $2 that later reverse-splits 1:10 would read $20 in
+adjusted history. `fetch` refuses if either file exists. `sweep` and `oos` refuse if
+either is missing, and the frozen file binds both hashes (`snapshot_hash`,
+`price_snapshot_hash`).
+
 ```bash
 .venv/bin/python3 scripts/volatile_swing_step7.py fetch \
   --assets-csv data/alpaca-assets.csv \
@@ -341,7 +350,7 @@ nothing can be frozen (record that in section 5.1).
 ```
 
 **(c) Commit the freeze.** Review the template; delete a setup only if you decline to
-freeze it. The file binds, by SHA-256, the snapshot, the asset CSV, the earnings CSV, the
+freeze it. The file binds, by SHA-256, the snapshot and its unadjusted companion, the asset CSV, the earnings CSV, the
 symbol set and every non-grid strategy setting the sweep ran under, plus both windows.
 Never tune on, or look at, out-of-sample results before this commit.
 

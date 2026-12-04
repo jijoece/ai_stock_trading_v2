@@ -21,6 +21,7 @@ from trading_research.backtesting.alpaca_history import AlpacaHistoricalDataProv
 from trading_research.backtesting.models import BacktestError
 from trading_research.backtesting.strategy_backtest_runner import acquire_snapshot
 from trading_research.backtesting.volatile_swing_baselines import GRID_IDS, setup_of_grid_id
+from trading_research.backtesting.volatile_swing_report import price_basis_snapshot_path
 from trading_research.backtesting.volatile_swing_step7 import Step7Error
 
 D = Decimal
@@ -56,8 +57,8 @@ def _rows(**overrides):
 
 SHA = "a" * 64
 BINDINGS = {
-    "snapshot_hash": "b" * 64, "assets_csv_sha256": SHA, "earnings_csv_sha256": "c" * 64,
-    "strategy_config_sha256": "d" * 64, "symbols_sha256": "e" * 64,
+    "snapshot_hash": "b" * 64, "price_snapshot_hash": "f" * 64, "assets_csv_sha256": SHA,
+    "earnings_csv_sha256": "c" * 64, "strategy_config_sha256": "d" * 64, "symbols_sha256": "e" * 64,
 }
 
 
@@ -283,12 +284,14 @@ def test_committed_frozen_file_loads_with_its_commit_and_sha(tmp_path):
     assert frozen.setups["B"].config_id == "B_frac0.20_midpoint"
     assert frozen.in_sample == (IN_SAMPLE[0], IN_SAMPLE[1])
     assert frozen.snapshot_hash == BINDINGS["snapshot_hash"]
+    assert frozen.price_snapshot_hash == BINDINGS["price_snapshot_hash"]
 
 
 @pytest.mark.parametrize("override", [
     {"schema": "something-else/v1"},
     {"strategy_id": "mean_reversion"},
     {"snapshot_hash": "xyz"},
+    {"price_snapshot_hash": None},
     {"assets_csv_sha256": None},
     {"earnings_csv_sha256": "C" * 64},
     {"strategy_config_sha256": "short"},
@@ -408,11 +411,13 @@ def world(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp("vs7_world")
     assets, earnings = _write_inputs(tmp_path)
     snapshot = tmp_path / "snapshot.json"
-    # One snapshot that spans the in-sample AND the out-of-sample window, as the operator's fetch does.
-    acquire_snapshot(
-        data_source="fixture", snapshot_path=snapshot, symbols=tuple(sorted({*SYMBOLS, "SPY"})),
-        start=IN_SAMPLE[0], end=OOS[1], adjustment="split", env={}, now=NOW,
-    )
+    # One snapshot pair (split-adjusted and its unadjusted companion) that spans the in-sample AND the
+    # out-of-sample window, as the operator's fetch does.
+    for path, adjustment in ((snapshot, "split"), (price_basis_snapshot_path(snapshot), "raw")):
+        acquire_snapshot(
+            data_source="fixture", snapshot_path=path, symbols=tuple(sorted({*SYMBOLS, "SPY"})),
+            start=IN_SAMPLE[0], end=OOS[1], adjustment=adjustment, env={}, now=NOW,
+        )
     common = dict(
         strategy_config_path=None, initial_cash=D("100000"), data_source="fixture", snapshot_path=snapshot,
         asset_meta_path=assets, earnings_csv_path=earnings, universe_options=UNIVERSE, env={}, now=NOW,
@@ -428,6 +433,27 @@ def test_sweep_runs_exactly_the_ten_grid_configurations_in_sample(world):
     assert all({"trades", "sharpe", "expectancy", "max_drawdown", "backtest_run_id"} <= set(r) for r in rows)
     assert world["sweep"].bindings["snapshot_hash"]
     assert set(world["sweep"].bindings) == set(BINDINGS)
+
+
+def test_sweep_binds_the_unadjusted_price_snapshot_the_universe_screen_reads(world, monkeypatch):
+    price_path = price_basis_snapshot_path(world["snapshot"])
+    assert price_path == world["snapshot"].with_name("snapshot.raw.json")
+    raw = read_snapshot(price_path)
+    assert raw.adjustment == "raw"
+    assert world["sweep"].bindings["price_snapshot_hash"] == raw.content_hash
+    assert world["sweep"].bindings["snapshot_hash"] == read_snapshot(world["snapshot"]).content_hash
+    seen = {}
+    original = vs7.screen_universe
+
+    def spy(*args, **kwargs):
+        seen["price_bars"] = kwargs["price_bars_by_symbol"]
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(vs7, "screen_universe", spy)
+    vs7.run_in_sample_sweep(symbols=SYMBOLS, in_sample=IN_SAMPLE, **world["common"])
+    assert set(seen["price_bars"]) == set(SYMBOLS)
+    assert all(b.source_id.endswith(":raw") for bars in seen["price_bars"].values() for b in bars)
+    assert max(b.session_date for bars in seen["price_bars"].values() for b in bars) <= IN_SAMPLE[1]
 
 
 def test_sweep_is_repeatable(world):
@@ -493,6 +519,16 @@ def test_sweep_and_oos_never_fetch_a_missing_alpaca_snapshot(tmp_path):
         vs7.run_in_sample_sweep(symbols=SYMBOLS, in_sample=IN_SAMPLE, **common)
     assert err.value.code == "SNAPSHOT_MISSING"
     assert not missing.exists()
+
+
+def test_sweep_never_fetches_a_missing_unadjusted_companion(world, tmp_path):
+    split_only = tmp_path / "split-only.json"
+    split_only.write_bytes(world["snapshot"].read_bytes())
+    common = dict(world["common"], data_source="alpaca", snapshot_path=split_only)
+    with pytest.raises(Step7Error) as err:
+        vs7.run_in_sample_sweep(symbols=SYMBOLS, in_sample=IN_SAMPLE, **common)
+    assert err.value.code == "SNAPSHOT_MISSING" and "unadjusted" in str(err.value)
+    assert not price_basis_snapshot_path(split_only).exists()
 
 
 def test_sweep_is_a_backtest_whatever_the_configured_mode_says(tmp_path, world):
@@ -656,6 +692,7 @@ def test_an_uncommitted_frozen_file_is_refused_before_anything_is_written(world,
     ({"assets_csv_sha256": "0" * 64}, "asset"),
     ({"strategy_config_sha256": "0" * 64}, "strategy"),
     ({"snapshot_hash": "0" * 64}, "snapshot"),
+    ({"price_snapshot_hash": "0" * 64}, "unadjusted price snapshot"),
     ({"symbols_sha256": "0" * 64}, "symbol"),
 ])
 def test_out_of_sample_refuses_inputs_that_differ_from_the_frozen_bindings(world, tmp_path, override, field):

@@ -19,6 +19,15 @@ ATR is Wilder ATR from `analysis.indicators.average_true_range`, computed over t
 trailing `ATR_WINDOW_BARS` bars so every session costs the same regardless of how
 much history exists. It uses no bar after the session.
 
+Price basis. Rules 2 and 3 are dollar thresholds on what the session actually
+traded at. Split-adjusted history is not point-in-time for them: a split after
+the session rescales that session's close by a factor nobody knew yet (a stock
+at $2 that later reverse-splits 1:10 reads $20). Backtests therefore pass the
+unadjusted bars as `price_bars_by_symbol`; rules 2 and 3 read only those, while
+history, ATR and the signals keep the adjusted bars. Without them (the daily
+candidates, whose bars are adjusted only for splits up to that same session)
+the adjusted bars are used for every rule.
+
 No broker, model, scheduler or network import lives here.
 """
 from __future__ import annotations
@@ -209,6 +218,7 @@ def _atr_fraction(window: tuple[HistoricalBar, ...]) -> Decimal | None:
 def _screen_prepared(
     session: date, prepared: _Prepared, asset_meta: Mapping[str, AssetMeta], *,
     min_price: Decimal, min_dollar_volume: Decimal, min_history: int, top_fraction: Decimal,
+    price_prepared: _Prepared | None = None,
 ) -> UniverseSessionResult:
     exclusions: dict[str, tuple[str, ...]] = {}
     candidates: list[tuple[Decimal, str]] = []
@@ -217,14 +227,21 @@ def _screen_prepared(
         if count == 0 or dates[count - 1] != session:
             exclusions[symbol] = (REASON_NO_BAR,)
             continue
+        # Rules 2 and 3 read the unadjusted bars when given (see "Price basis" above).
+        price_bars, price_count = bars, count
+        if price_prepared is not None:
+            price_bars, price_dates = price_prepared.get(symbol, ((), []))
+            price_count = bisect_right(price_dates, session)
+            if price_count == 0 or price_dates[price_count - 1] != session:
+                exclusions[symbol] = (REASON_NO_BAR,)
+                continue
         reasons = list(asset_exclusions(asset_meta.get(symbol)))
-        last = bars[count - 1]
-        if last.close < min_price:
+        if price_bars[price_count - 1].close < min_price:
             reasons.append(REASON_PRICE)
-        if count < min_history or count < DOLLAR_VOLUME_SESSIONS:
+        if count < min_history or price_count < DOLLAR_VOLUME_SESSIONS:
             reasons.append(REASON_HISTORY)
         else:
-            recent = bars[count - DOLLAR_VOLUME_SESSIONS:count]
+            recent = price_bars[price_count - DOLLAR_VOLUME_SESSIONS:price_count]
             average = sum((b.close * b.volume for b in recent), Decimal("0")) / Decimal(DOLLAR_VOLUME_SESSIONS)
             if average < min_dollar_volume:
                 reasons.append(REASON_DOLLAR_VOLUME)
@@ -254,12 +271,15 @@ def screen_session(
     asset_meta: Mapping[str, AssetMeta], *,
     min_price: Decimal = Decimal("10"), min_dollar_volume: Decimal = Decimal("25000000"),
     min_history: int = 220, top_fraction: Decimal = Decimal("0.20"),
+    price_bars_by_symbol: Mapping[str, tuple[HistoricalBar, ...]] | None = None,
 ) -> UniverseSessionResult:
-    """Screen one session. Reads only bars dated on or before `session`."""
+    """Screen one session. Reads only bars dated on or before `session`. `price_bars_by_symbol` (unadjusted)
+    is the basis of the price and dollar-volume rules when given."""
     _validate(min_price, min_dollar_volume, min_history, top_fraction)
     return _screen_prepared(
         session, _prepare(bars_by_symbol), asset_meta, min_price=min_price,
         min_dollar_volume=min_dollar_volume, min_history=min_history, top_fraction=top_fraction,
+        price_prepared=None if price_bars_by_symbol is None else _prepare(price_bars_by_symbol),
     )
 
 
@@ -268,14 +288,18 @@ def screen_universe(
     asset_meta: Mapping[str, AssetMeta], *,
     min_price: Decimal = Decimal("10"), min_dollar_volume: Decimal = Decimal("25000000"),
     min_history: int = 220, top_fraction: Decimal = Decimal("0.20"),
+    price_bars_by_symbol: Mapping[str, tuple[HistoricalBar, ...]] | None = None,
 ) -> dict[date, UniverseSessionResult]:
-    """Screen every session in `sessions`; bars are sorted once, not per session."""
+    """Screen every session in `sessions`; bars are sorted once, not per session. `price_bars_by_symbol`
+    (unadjusted) is the basis of the price and dollar-volume rules when given."""
     _validate(min_price, min_dollar_volume, min_history, top_fraction)
     prepared = _prepare(bars_by_symbol)
+    price_prepared = None if price_bars_by_symbol is None else _prepare(price_bars_by_symbol)
     return {
         session: _screen_prepared(
             session, prepared, asset_meta, min_price=min_price,
             min_dollar_volume=min_dollar_volume, min_history=min_history, top_fraction=top_fraction,
+            price_prepared=price_prepared,
         )
         for session in sorted(set(sessions))
     }

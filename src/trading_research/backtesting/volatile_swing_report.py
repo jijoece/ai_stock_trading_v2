@@ -72,6 +72,17 @@ from .volatile_universe import asset_exclusions, load_asset_meta, screen_univers
 REPORT_VERSION = 1
 DEFAULT_RANDOM_RUNS = 200
 DEFAULT_RANDOM_SEED = 20240101
+# The universe screen's price and dollar-volume rules read what each session actually traded at
+# (`volatile_universe` "Price basis"); signals and returns keep the split-adjusted snapshot.
+PRICE_BASIS_ADJUSTMENT = "raw"
+
+
+def price_basis_snapshot_path(snapshot_path: Path | str | None) -> Path | None:
+    """The unadjusted companion of a split-adjusted snapshot: `<stem>.raw<suffix>` beside it."""
+    if snapshot_path is None:
+        return None
+    path = Path(snapshot_path)
+    return path.with_name(f"{path.stem}.{PRICE_BASIS_ADJUSTMENT}{path.suffix}")
 
 BASE_CAVEATS = (
     "Research output only; not financial advice.",
@@ -396,20 +407,27 @@ def run_volatile_swing_report(
     delisted = tuple(
         symbol for symbol in names if symbol in asset_meta and not asset_exclusions(asset_meta[symbol])
     )
-    snapshot = acquire_snapshot(
-        data_source=data_source, snapshot_path=snapshot_path, symbols=tuple(sorted({*names, benchmark})),
-        start=in_start, end=oos_end, adjustment="split", env=env, now=now or datetime.now(timezone.utc),
-        delisted=delisted,
+    snapshot_args: dict[str, Any] = dict(
+        data_source=data_source, symbols=tuple(sorted({*names, benchmark})), start=in_start, end=oos_end,
+        env=env, now=now or datetime.now(timezone.utc), delisted=delisted,
+    )
+    snapshot = acquire_snapshot(snapshot_path=snapshot_path, adjustment="split", **snapshot_args)
+    price_snapshot = acquire_snapshot(
+        snapshot_path=price_basis_snapshot_path(snapshot_path), adjustment=PRICE_BASIS_ADJUSTMENT, **snapshot_args,
     )
     provider = AlpacaHistoricalDataProvider(snapshot)
     bars = load_bars(provider, {*names, benchmark}, start=snapshot.fetch_start, end=oos_end)
     if benchmark not in bars:
         raise BacktestError(f"no bars for benchmark {benchmark}")
+    price_bars = load_bars(
+        AlpacaHistoricalDataProvider(price_snapshot), names, start=price_snapshot.fetch_start, end=oos_end,
+    )
 
     earnings, covered = load_earnings_dates(earnings_csv_path)
     stock_bars = {s: b for s, b in bars.items() if s != benchmark}
     universe = screen_universe(
-        _trading_sessions(in_start, oos_end), stock_bars, asset_meta, **dict(universe_options or {}),
+        _trading_sessions(in_start, oos_end), stock_bars, asset_meta, price_bars_by_symbol=price_bars,
+        **dict(universe_options or {}),
     )
     screening_config = load_screening_config(screening_config_path)
 
@@ -460,7 +478,9 @@ def run_volatile_swing_report(
         strategy_config=base, in_sample=in_sample, out_of_sample=out_of_sample, setups=setup_figures, spy=spy,
         context=context, survivorship=survivorship, grid=grid, frozen_config_ids=frozen_config_ids,
         data={"provider": snapshot.provider, "snapshot_hash": snapshot.content_hash,
-              "price_adjustment": snapshot.adjustment, "symbols": len(names)},
+              "price_adjustment": snapshot.adjustment, "symbols": len(names),
+              "screen_price_snapshot_hash": price_snapshot.content_hash,
+              "screen_price_adjustment": price_snapshot.adjustment},
     )
 
 

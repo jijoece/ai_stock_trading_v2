@@ -203,6 +203,52 @@ def test_dollar_volume_uses_only_the_latest_twenty_sessions():
     assert screen_session(LAST, data, assets).exclusions["RCNT"] == (vu.REASON_DOLLAR_VOLUME,)
 
 
+# -- price basis: a split after the session never changes its screen --------------------------
+
+
+def _split_case(symbol: str, *, raw_close: str, raw_volume: int, factor: str):
+    """Raw bars as traded, and the same bars split-adjusted for a split *after* LAST: prices divided by
+    `factor`, volumes multiplied by it (factor 10 = a later 10:1 split; 0.1 = a later 1:10 reverse split)."""
+    data, assets = universe({"AAA": "0.010", "BBB": "0.020"})
+    raw = dict(data, **{symbol: bars(symbol, pad="0.05", close=raw_close, volume=raw_volume)})
+    f = Decimal(factor)
+    adjusted = dict(data, **{symbol: bars(
+        symbol, pad="0.05", close=str(Decimal(raw_close) / f), volume=int(raw_volume * f),
+    )})
+    assets[symbol] = meta(symbol)
+    return raw, adjusted, assets
+
+
+def test_a_later_reverse_split_cannot_admit_a_stock_that_traded_below_the_price_floor():
+    raw, adjusted, assets = _split_case("RVRS", raw_close="2", raw_volume=20_000_000, factor="0.1")
+    assert "RVRS" in screen_session(LAST, adjusted, assets).ranks  # the look-ahead: adjusted close reads $20
+    result = screen_session(LAST, adjusted, assets, price_bars_by_symbol=raw)
+    assert result.exclusions["RVRS"] == (vu.REASON_PRICE,)
+
+
+def test_a_later_forward_split_cannot_exclude_a_stock_that_traded_above_the_price_floor():
+    raw, adjusted, assets = _split_case("FWRD", raw_close="50", raw_volume=1_000_000, factor="10")
+    assert screen_session(LAST, adjusted, assets).exclusions["FWRD"] == (vu.REASON_PRICE,)  # adjusted: $5
+    assert "FWRD" in screen_session(LAST, adjusted, assets, price_bars_by_symbol=raw).ranks
+
+
+@pytest.mark.parametrize("factor", ["10", "0.1", "3"])
+def test_screen_with_unadjusted_price_bars_is_invariant_to_a_later_split(factor):
+    raw, adjusted, assets = _split_case("SPLT", raw_close="12", raw_volume=3_000_000, factor=factor)
+    sessions = DAYS[HISTORY - 5:HISTORY]
+    assert screen_universe(sessions, adjusted, assets, price_bars_by_symbol=raw) == screen_universe(
+        sessions, raw, assets, price_bars_by_symbol=raw,
+    )
+
+
+def test_a_missing_unadjusted_bar_excludes_fail_closed():
+    raw, adjusted, assets = _split_case("GAP", raw_close="50", raw_volume=1_000_000, factor="1")
+    raw = dict(raw, GAP=raw["GAP"][:-1])  # no unadjusted bar for LAST
+    assert screen_session(LAST, adjusted, assets, price_bars_by_symbol=raw).exclusions["GAP"] == (vu.REASON_NO_BAR,)
+    del raw["GAP"]
+    assert screen_session(LAST, adjusted, assets, price_bars_by_symbol=raw).exclusions["GAP"] == (vu.REASON_NO_BAR,)
+
+
 def test_multiple_failures_list_every_reason_in_stable_order():
     data, assets = universe({"AAA": "0.010", "BBB": "0.020"})
     data["BAD"] = bars("BAD", pad="0.05", close="5", volume=10, days=DAYS[HISTORY - 30:], count=30)

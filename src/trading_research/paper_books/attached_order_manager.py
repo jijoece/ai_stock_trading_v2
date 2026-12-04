@@ -35,11 +35,11 @@ What it does
   reconciliation is active.
 * **Management** (`manage_attached_orders`): per tracked entry, refresh the
   broker tree, cancel an entry not filled by the end of its validity window,
-  check stop coverage after every fill (uncovered shares -> one working
-  corrective SELL at a time of at most the uncovered quantity, regular
-  session only; an ended attempt that left shares uncovered is followed by a
-  new one, at most `_MAX_CORRECTIVE_ATTEMPTS`, and new entries halt until
-  reconciliation passes), keep an exit in progress moving,
+  check stop coverage after every fill (uncovered shares -> one corrective
+  SELL of at most the uncovered quantity, regular session only, once per
+  incident per ADR 0010 A5; if it ends without clearing the gap it is never
+  replaced automatically, the incident stays open for the operator, and new
+  entries halt until reconciliation passes), keep an exit in progress moving,
   and re-place a resting stop before the broker's GTC age limit (at the same
   level; a replacement never loosens).
 * **Exits** (`request_attached_exit`, A4 option 2): cancel the stop, confirm
@@ -154,7 +154,8 @@ _STATE_FROM_BROKER = {
     "stopped": eb.STATE_CANCELLED, "suspended": eb.STATE_CANCELLED,
 }
 _DEFINITIVE_REJECT = "BROKER_REJECTED"
-_MAX_CORRECTIVE_ATTEMPTS = 3  # corrective SELLs per entry before the coverage gap waits for the operator
+# ADR 0010 A5: an automatic corrective exit runs "once per incident". Raising this needs an ADR amendment.
+_MAX_CORRECTIVE_ATTEMPTS = 1
 
 
 class AttachedOrderRuntime(Protocol):
@@ -1241,13 +1242,15 @@ def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, n
 
 def _corrective_sell(conn, lease, runtime, *, plan: EntryPlan, uncovered: int, details: dict, fingerprint, config,
                      now, operator) -> list[str]:
-    """At most one corrective SELL working at a time, never more than the uncovered quantity.
+    """At most `_MAX_CORRECTIVE_ATTEMPTS` corrective SELLs per entry (one: ADR 0010 A5 "once per
+    incident"), never more than the uncovered quantity.
 
-    Each attempt has its own deterministic id (ordinal 1, 2, ...). The latest attempt is looked up first and
-    is never resubmitted. Only once the broker shows it ended (rejected, or expired/cancelled after a partial
-    fill) does the next ordinal go out, sized from a fresh re-read so the ended attempt's final fills count.
-    An attempt whose outcome is unknown is not terminal, so it blocks a new one. Attempts are bounded; past
-    the bound the coverage-gap incident stays open for the operator."""
+    An existing attempt is only looked up, never resubmitted. An attempt whose outcome is unknown is not
+    terminal and stays the working one. Once the broker shows the last allowed attempt ended (rejected, or
+    expired/cancelled after a partial fill) with shares still uncovered, no further SELL is submitted: the
+    coverage-gap incident stays open with `corrective_attempts_exhausted` and new entries stay halted
+    until the operator acts. The ordinal path below is kept so a later ADR amendment that authorizes
+    bounded retries only has to raise the bound."""
     book_id = plan.intent["book_id"]
     intent_id = plan.intent["paper_order_intent_id"]
 

@@ -522,7 +522,8 @@ def _sells(h):
 
 
 @pytest.mark.parametrize("rejection", ["at_submission", "after_acceptance"])
-def test_rejected_corrective_sell_is_retried_under_a_new_id(tmp_path, monkeypatch, rejection):
+def test_rejected_corrective_sell_is_not_retried_and_escalates(tmp_path, monkeypatch, rejection):
+    # ADR 0010 A5: the automatic corrective exit runs once per incident; a failed one escalates.
     h = _coverage_gap(tmp_path, monkeypatch)
     if rejection == "at_submission":
         h.gateway.inject_fault("submit_exit", "reject")
@@ -531,19 +532,18 @@ def test_rejected_corrective_sell_is_retried_under_a_new_id(tmp_path, monkeypatc
         (first,) = _sells(h)
         h.gateway.reject_attached(first.broker_order_id)
     assert result["status"] == manager.STATUS_COVERAGE_GAP
-    (result,) = h.manage()["results"]
-    working = [o for o in _sells(h) if o.state not in ("rejected",)]
-    assert len(working) == 1 and working[0].quantity == 2
-    first_id = result["actions"][-1].split()[-1]
-    h.manage()  # the working retry is only looked up
-    assert len([o for o in _sells(h) if o.state != "rejected"]) == 1
-    assert result["status"] == manager.STATUS_COVERAGE_GAP and first_id == working[0].client_order_id
-    h.gateway.fill_attached(working[0].broker_order_id, quantity=2, price="49.00")
-    (result,) = h.manage()["results"]
-    assert (result["status"], result["held"]) == ("OK", 0)
+    for _ in range(3):
+        (result,) = h.manage()["results"]
+    submitted = [cid for op, cid in h.gateway.attached_calls if op == "submit_exit"]
+    assert len(submitted) == 1
+    assert all(o.state == "rejected" for o in _sells(h))
+    assert result["status"] == manager.STATUS_COVERAGE_GAP and result["uncovered"] == 2
+    assert result["corrective_attempts_exhausted"] == 1
+    assert any("operator action required" in action for action in result["actions"])
+    assert any("CRITICAL_RECONCILIATION_ACTIVE" in reason for reason in h.blocked())
 
 
-def test_partly_filled_corrective_that_expires_is_followed_by_one_for_the_rest(tmp_path, monkeypatch):
+def test_partly_filled_corrective_that_expires_is_not_followed_by_another(tmp_path, monkeypatch):
     h = _coverage_gap(tmp_path, monkeypatch)
     h.manage()
     (first,) = _sells(h)
@@ -554,24 +554,23 @@ def test_partly_filled_corrective_that_expires_is_followed_by_one_for_the_rest(t
     assert first.state == "expired"
     h.clock.now = IN_SESSION + timedelta(days=1)
     (result,) = h.manage()["results"]
+    assert len(_sells(h)) == 1  # the residual is left for the operator, not sold automatically
     assert result["status"] == manager.STATUS_COVERAGE_GAP and result["uncovered"] == 1
-    second = [o for o in _sells(h) if o.broker_order_id != first.broker_order_id]
-    assert len(second) == 1 and second[0].quantity == 1  # only the residual quantity
-    h.gateway.fill_attached(second[0].broker_order_id, quantity=1, price="48.00")
-    (result,) = h.manage()["results"]
-    assert (result["status"], result["held"]) == ("OK", 0)
-    assert h.gateway._position_quantity("VOLA") == 0
+    assert result["corrective_attempts_exhausted"] == 1
+    assert h.gateway._position_quantity("VOLA") == 1
+    assert h.blocked()
 
 
-def test_corrective_attempts_are_bounded(tmp_path, monkeypatch):
+def test_corrective_attempts_are_once_per_incident(tmp_path, monkeypatch):
+    assert manager._MAX_CORRECTIVE_ATTEMPTS == 1  # ADR 0010 A5; raising it needs an ADR amendment
     h = _coverage_gap(tmp_path, monkeypatch)
-    for _ in range(manager._MAX_CORRECTIVE_ATTEMPTS + 2):
+    for _ in range(4):
         h.gateway.inject_fault("submit_exit", "reject")
         (result,) = h.manage()["results"]
     submitted = [cid for op, cid in h.gateway.attached_calls if op == "submit_exit"]
-    assert len(submitted) == len(set(submitted)) == manager._MAX_CORRECTIVE_ATTEMPTS
+    assert len(submitted) == 1
     assert result["status"] == manager.STATUS_COVERAGE_GAP
-    assert result["corrective_attempts_exhausted"] == manager._MAX_CORRECTIVE_ATTEMPTS
+    assert result["corrective_attempts_exhausted"] == 1
     assert h.blocked()
 
 
