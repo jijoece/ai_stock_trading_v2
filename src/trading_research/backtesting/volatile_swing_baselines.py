@@ -377,6 +377,7 @@ def random_entry_baseline(
     expectancies: list[Decimal] = []
     trade_counts: list[int] = []
     run_ids: list[str] = []
+    stale_runs = 0
     for run_index in range(runs):
         run_seed = derive_run_seed(seed, run_index)
         entries: list[EntrySignal] = []
@@ -392,11 +393,14 @@ def random_entry_baseline(
                 entry = spec(session, symbol)
                 if entry is None:
                     continue
+                # The seeded rank travels with the signal: without it the engine orders a session's entries by
+                # signal id (the symbol), so contested slots would go to alphabetically earlier names.
                 entries.append(EntrySignal(
                     signal_id=f"random-{run_seed:016x}-{session.isoformat()}-{symbol}", symbol=symbol,
                     generated_after_session=session, limit_price=entry.limit, quantity_hint=DEFAULT_QUANTITY_HINT,
                     initial_stop_reference=entry.stop, target_reference=None,
                     maximum_holding_sessions=strategy_config.maximum_holding_days, signal_exit=entry.signal_exit,
+                    entry_priority=taken,
                 ))
                 taken += 1
         result = run_backtest(
@@ -406,15 +410,28 @@ def random_entry_baseline(
         metrics = compute_strategy_metrics(result, tuple(entries))
         run_ids.append(result.backtest_run_id)
         trade_counts.append(metrics.number_of_trades)
+        if missing_position_bar_count(result) > 0:
+            stale_runs += 1
         sharpe = sharpe_ratio(daily_returns(equity_curve(result)))
         if metrics.number_of_trades > 0 and sharpe is not None and metrics.expectancy is not None:
             sharpes.append(sharpe)
             expectancies.append(metrics.expectancy)
+    # A run holding a position valued at a stale close (a history that ended while open) has an unreliable
+    # equity curve, exactly as for the strategy (`summarize_backtest`). Dropping such runs would bias the
+    # control towards names that survived, so any stale run invalidates the percentiles instead: the gate's
+    # `sharpe_above_random_p95` then fails closed on the missing p95.
+    valid = stale_runs == 0
     return {
         "setup": setup, "runs": runs, "seed": seed, "runs_with_trades": len(sharpes),
+        "runs_with_stale_position_marks": stale_runs,
         "mean_trades_per_run": (Decimal(sum(trade_counts)) / runs).quantize(METRIC_QUANTUM),
-        "sharpe": {"p50": percentile(sharpes, 50), "p95": percentile(sharpes, 95)},
-        "expectancy": {"p50": percentile(expectancies, 50), "p95": percentile(expectancies, 95)},
+        "sharpe": {
+            "p50": percentile(sharpes, 50) if valid else None, "p95": percentile(sharpes, 95) if valid else None,
+        },
+        "expectancy": {
+            "p50": percentile(expectancies, 50) if valid else None,
+            "p95": percentile(expectancies, 95) if valid else None,
+        },
         "runs_digest": hashlib.sha256("|".join(run_ids).encode()).hexdigest(),
         "seed_derivation": "sha256('volatile_swing_random_entry:{seed}:{run_index}')[:16] as an integer; "
                            "entries ordered by sha256('{run_seed}:{session}:{symbol}')",

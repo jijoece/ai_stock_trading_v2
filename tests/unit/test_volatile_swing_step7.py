@@ -526,6 +526,15 @@ def test_write_tuning_outputs_writes_summary_markdown_and_a_template_only_with_a
     assert loser["frozen_template"] is None and not (tmp_path / "l" / vs7.TEMPLATE_NAME).exists()
 
 
+def test_a_no_winner_resweep_removes_the_earlier_template_from_a_reused_directory(tmp_path):
+    out = tmp_path / "reports"
+    winner = vs7.write_tuning_outputs(_summary(), out)
+    assert Path(winner["frozen_template"]).exists()
+    loser = vs7.write_tuning_outputs(_summary([_row(c, trades=1) for c in GRID_IDS]), out)
+    assert loser["frozen_template"] is None
+    assert not (out / vs7.TEMPLATE_NAME).exists()
+
+
 def _frozen_for_world(world, repo, *, setups=None, commit=True, **overrides):
     b = world["sweep"].bindings
     doc = _doc(
@@ -567,6 +576,50 @@ def test_a_second_out_of_sample_run_is_refused_and_publishes_nothing(world, tmp_
         _oos(world, frozen, tmp_path / "second")
     assert err.value.code == "OUT_OF_SAMPLE_ALREADY_RUN"
     assert not (tmp_path / "second").exists()
+
+
+class _Interrupted(Exception):
+    pass
+
+
+def test_an_identical_run_interrupted_between_setup_commits_can_complete_once(world, tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    frozen = _frozen_for_world(world, repo)
+    real_commit = vs7.commit_oos_run
+
+    def fail_on_b(path, setup, entry):
+        if setup == "B":
+            raise _Interrupted("interrupted after A committed")
+        real_commit(path, setup, entry)
+
+    monkeypatch.setattr(vs7, "commit_oos_run", fail_on_b)
+    with pytest.raises(_Interrupted):
+        _oos(world, frozen, tmp_path / "first")
+    ledger = json.loads(vs7.ledger_path(frozen).read_text())
+    assert ledger["runs"]["A"]["status"] == "committed" and ledger["runs"]["B"]["status"] == "pending"
+    committed_a = dict(ledger["runs"]["A"])
+
+    monkeypatch.setattr(vs7, "commit_oos_run", real_commit)
+    result = _oos(world, frozen, tmp_path / "first")  # the identical run completes B
+    ledger = json.loads(vs7.ledger_path(frozen).read_text())
+    assert ledger["runs"]["A"] == committed_a  # A is not committed a second time
+    assert ledger["runs"]["B"]["status"] == "committed"
+    assert ledger["runs"]["B"]["run_id"] == result["setups"]["B"]["run_id"]
+    with pytest.raises(Step7Error) as err:
+        _oos(world, frozen, tmp_path / "again")
+    assert err.value.code == "OUT_OF_SAMPLE_ALREADY_RUN"
+
+
+def test_a_different_run_cannot_complete_an_interrupted_pair(world, tmp_path):
+    repo = _repo(tmp_path)
+    frozen = _frozen_for_world(world, repo)
+    entries = {"A": {"run_id": "a-1"}, "B": {"run_id": "b-1"}}
+    assert vs7.reserve_oos_runs(frozen, entries) == ("A", "B")
+    vs7.commit_oos_run(frozen, "A", entries["A"])
+    with pytest.raises(Step7Error) as err:
+        vs7.reserve_oos_runs(frozen, {"A": {"run_id": "a-1"}, "B": {"run_id": "b-2"}})
+    assert err.value.code == "OUT_OF_SAMPLE_ALREADY_RUN"
+    assert vs7.reserve_oos_runs(frozen, entries) == ("B",)
 
 
 def test_a_different_seed_cannot_be_used_to_rerun_a_setup(world, tmp_path):

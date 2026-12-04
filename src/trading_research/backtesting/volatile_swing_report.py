@@ -67,7 +67,7 @@ from .volatile_swing_baselines import (
     summarize_backtest,
     survivorship_coverage,
 )
-from .volatile_universe import load_asset_meta, screen_universe
+from .volatile_universe import asset_exclusions, load_asset_meta, screen_universe
 
 REPORT_VERSION = 1
 DEFAULT_RANDOM_RUNS = 200
@@ -208,12 +208,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     for setup, s in r["setups"].items():
         out.append(f"| {setup} | " + " | ".join(str(s["exit_reasons"].get(k, 0)) for k in REPORTED_EXIT_REASONS) + " |")
     out += ["", "## Random-entry baseline", "",
-            "| Setup | Runs | Seed | Runs with trades | Sharpe p50 | Sharpe p95 | Expectancy p50 | Expectancy p95 |",
-            "|---|---|---|---|---|---|---|---|"]
+            "| Setup | Runs | Seed | Runs with trades | Runs with stale marks | Sharpe p50 | Sharpe p95 "
+            "| Expectancy p50 | Expectancy p95 |",
+            "|---|---|---|---|---|---|---|---|---|"]
     for setup, s in r["setups"].items():
         rnd = s["random_entry"]
         out.append(
-            f"| {setup} | {rnd['runs']} | {rnd['seed']} | {rnd['runs_with_trades']} | {_cell(rnd['sharpe']['p50'])} "
+            f"| {setup} | {rnd['runs']} | {rnd['seed']} | {rnd['runs_with_trades']} "
+            f"| {_cell(rnd.get('runs_with_stale_position_marks'))} | {_cell(rnd['sharpe']['p50'])} "
             f"| {_cell(rnd['sharpe']['p95'])} | {_cell(rnd['expectancy']['p50'])} | {_cell(rnd['expectancy']['p95'])} |"
         )
     spy = r["baselines"]["spy_buy_and_hold"]
@@ -387,8 +389,13 @@ def run_volatile_swing_report(
     if not names or not benchmark:
         raise BacktestError("at least one symbol and a benchmark are required")
     asset_meta = load_asset_meta(asset_meta_path)
-    # Delisted names (inactive in the export) are kept for survivorship: they may end before the last session.
-    delisted = tuple(symbol for symbol in names if asset_meta.get(symbol) and asset_meta[symbol].status == "inactive")
+    # The same early-end policy as the fetch, the sweep and the out-of-sample checks
+    # (`volatile_swing_step7.early_end_exempt_symbols`): every candidate, active or delisted, may end before the
+    # last session or have no bars. A narrower policy here would refuse, at report time, a snapshot those
+    # steps accepted, after the out-of-sample ledger was already reserved.
+    delisted = tuple(
+        symbol for symbol in names if symbol in asset_meta and not asset_exclusions(asset_meta[symbol])
+    )
     snapshot = acquire_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=tuple(sorted({*names, benchmark})),
         start=in_start, end=oos_end, adjustment="split", env=env, now=now or datetime.now(timezone.utc),

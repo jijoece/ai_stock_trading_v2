@@ -157,9 +157,13 @@ def build_soak_report(
             session = _session(row["filled_at"])
             session_open = opens.get((row["symbol"], session))
             reference: Decimal | None
+            # The engine's entry and stop references are min(level, session open). Without the open the
+            # reference is unknown, never the bare limit or stop: substituting those would hide the slippage of a
+            # gap through the level and count the fill as referenced. Such a fill fails the cost criterion as
+            # unreferenced until a snapshot covering its session is passed.
             if kind == FILL_ENTRY:
-                reference = min(limit, session_open) if session_open is not None else limit
-                adverse = (price - reference) / reference * _BPS
+                reference = min(limit, session_open) if session_open is not None else None
+                adverse = (price - reference) / reference * _BPS if reference is not None else None
                 allowance: Decimal | None = assumptions.slippage_bps
                 bought += quantity
                 cost += quantity * price
@@ -167,7 +171,7 @@ def build_soak_report(
                 sold += quantity
                 proceeds += quantity * price
                 if kind == FILL_STOP and stop is not None:
-                    reference = min(stop, session_open) if session_open is not None else stop
+                    reference = min(stop, session_open) if session_open is not None else None
                     allowance = assumptions.stop_bps
                 elif kind == FILL_EXIT:
                     reference = session_open

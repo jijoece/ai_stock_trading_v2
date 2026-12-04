@@ -89,3 +89,29 @@ def test_spac_names_are_excluded(name):
 @pytest.mark.parametrize("name", ["Acquisition Holdings Software Inc", "Mergers Software Corp", "Core Acquire Inc"])
 def test_non_spac_names_mentioning_acquisition_are_kept(name):
     assert asset_exclusions(AssetMeta("ACQ", name, "NASDAQ", "active")) == ()
+
+
+class _StopAtSnapshot(Exception):
+    pass
+
+
+def test_the_report_uses_the_same_early_end_exemption_as_the_fetch_and_sweep(tmp_path, monkeypatch):
+    from trading_research.backtesting import volatile_swing_report as report
+
+    _assets(tmp_path)  # writes tmp_path / "assets.csv"
+    seen = {}
+
+    def capture(**kwargs):
+        seen["delisted"] = tuple(sorted(kwargs["delisted"]))
+        raise _StopAtSnapshot
+
+    monkeypatch.setattr(report, "acquire_snapshot", capture)
+    with pytest.raises(_StopAtSnapshot):
+        report.run_volatile_swing_report(
+            strategy_config_path=None, symbols=("AAA", "STALE", "DELI"),
+            in_sample=(date(2024, 1, 2), date(2024, 6, 28)), out_of_sample=(date(2024, 7, 1), date(2024, 12, 31)),
+            initial_cash=Decimal("100000"), data_source="snapshot", snapshot_path=tmp_path / "unused.json",
+            asset_meta_path=tmp_path / "assets.csv", earnings_csv_path=tmp_path / "unused.csv",
+        )
+    expected = tuple(s for s in vs7.early_end_exempt_symbols(_assets(tmp_path)) if s in {"AAA", "STALE", "DELI"})
+    assert seen["delisted"] == expected == ("AAA", "DELI", "STALE")

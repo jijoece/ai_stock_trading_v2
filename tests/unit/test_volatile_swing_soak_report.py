@@ -52,7 +52,8 @@ def traded(tmp_path, monkeypatch):
 
 def test_report_classifies_fills_and_measures_slippage_against_the_engine_reference(traded):
     session = IN_SESSION.date()
-    report = soak.build_soak_report(traded.conn, book_id=BOOK, opens={("SWNG", session): Decimal("21.00")})
+    opens = {("SWNG", session): Decimal("21.00"), ("VOLA", session): Decimal("51.00")}
+    report = soak.build_soak_report(traded.conn, book_id=BOOK, opens=opens)
     by_kind = {(fill["symbol"], fill["kind"]): fill for fill in report["fills"]}
     assert set(by_kind) == {("VOLA", "ENTRY"), ("VOLA", "STOP"), ("SWNG", "ENTRY"), ("SWNG", "EXIT")}
     vola_entry = by_kind[("VOLA", "ENTRY")]
@@ -74,8 +75,19 @@ def test_report_classifies_fills_and_measures_slippage_against_the_engine_refere
 def test_market_exit_without_a_session_open_fails_closed(traded):
     report = soak.build_soak_report(traded.conn, book_id=BOOK)
     slippage = criterion(report, "slippage_within_assumption")
-    assert slippage["passed"] is False and slippage["value"]["unreferenced_fills"] == 1
+    # Every fill (entries and the stop included) needs its session open; none is referenced without one.
+    assert slippage["passed"] is False and slippage["value"]["unreferenced_fills"] == 4
     assert any("no reference price" in reason for reason in slippage["reasons"])
+
+
+def test_entry_and_stop_fills_without_a_session_open_are_unreferenced_not_measured_at_the_level(traded):
+    session = IN_SESSION.date()
+    report = soak.build_soak_report(traded.conn, book_id=BOOK, opens={("SWNG", session): Decimal("21.00")})
+    by_kind = {(fill["symbol"], fill["kind"]): fill for fill in report["fills"]}
+    for key in (("VOLA", "ENTRY"), ("VOLA", "STOP")):
+        assert by_kind[key]["reference_price"] is None and by_kind[key]["adverse_slippage_bps"] is None
+    slippage = criterion(report, "slippage_within_assumption")
+    assert slippage["passed"] is False and slippage["value"]["unreferenced_fills"] == 2
 
 
 def test_report_is_read_only(traded, tmp_path):
@@ -147,6 +159,19 @@ def test_d19_fails_on_each_criterion(tmp_path, count, start, exit_price, fill, f
     report = soak.build_soak_report(conn, book_id=BOOK, opens=opens)
     assert [item["name"] for item in report["criteria"] if not item["passed"]] == [failing]
     assert report["d19"] == "FAIL"
+
+
+def test_d19_fails_when_the_snapshot_omits_entry_opens_even_if_exits_are_covered(tmp_path):
+    conn = connect(tmp_path / "soak.sqlite3")
+    opens = seed_round_trips(conn, 31, start=date(2027, 1, 4), exit_price="10.20", exit_fill_price="10.19",
+                             open_price="9.00")  # gap-down entries: the engine's reference is the 9.00 open
+    complete = soak.build_soak_report(conn, book_id=BOOK, opens=opens)
+    assert criterion(complete, "slippage_within_assumption")["passed"] is False
+    exits_only = {key: value for key, value in opens.items() if value != Decimal("9.00")}
+    partial = soak.build_soak_report(conn, book_id=BOOK, opens=exits_only)
+    slippage = criterion(partial, "slippage_within_assumption")
+    assert slippage["passed"] is False and slippage["value"]["unreferenced_fills"] == 31
+    assert partial["d19"] == "FAIL"
 
 
 def test_d19_needs_three_calendar_months(tmp_path):

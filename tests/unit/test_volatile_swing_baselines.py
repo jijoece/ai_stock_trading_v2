@@ -356,6 +356,65 @@ def test_random_entry_baseline_supports_setup_b():
     assert result["setup"] == "B" and result["runs_with_trades"] > 0
 
 
+def test_random_entries_carry_their_seeded_rank_into_the_engine(monkeypatch):
+    captured: list = []
+    real = vb.run_backtest
+
+    def capture(**kwargs):
+        captured.append(kwargs["signals"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(vb, "run_backtest", capture)
+    _random(runs=2)
+    assert captured
+    for signals in captured:
+        by_session: dict = {}
+        for signal in signals:
+            by_session.setdefault(signal.generated_after_session, []).append(signal)
+        for session, group in by_session.items():
+            run_seed = int(group[0].signal_id.split("-")[1], 16)
+            ranked = sorted(group, key=lambda s: vb._pick_key(run_seed, session, s.symbol))
+            assert [s.entry_priority for s in ranked] == list(range(len(group)))
+    # The engine now processes a session's entries in seeded order, not by signal id (the symbol).
+    from trading_research.backtesting.engine import _entry_order
+    for signals in captured:
+        ordered = sorted(signals, key=_entry_order)
+        for a, b in zip(ordered, ordered[1:]):
+            if a.generated_after_session == b.generated_after_session:
+                assert a.entry_priority < b.entry_priority
+
+
+def test_a_random_run_with_a_stale_position_mark_invalidates_the_percentiles():
+    # Half the names stop trading at the cut while the rest keep the calendar going; only the stopped names are
+    # eligible on the entry sessions, so a random run can hold one past its last bar.
+    cut = DAYS[60]
+    stopped = SYMBOLS[:6]
+    truncated = {
+        symbol: tuple(bar for bar in bars if symbol not in stopped or bar.session_date <= cut)
+        for symbol, bars in BARS.items()
+    }
+    universe = {day: _screen(day, stopped if day < cut else SYMBOLS[6:]) for day in DAYS}
+    counts = {DAYS[i]: 2 for i in range(52, 60, 2)}
+    strategy_config = _base()
+    result = random_entry_baseline(
+        universe, truncated, counts, runs=4, seed=7, config=_engine_config(strategy_config),
+        strategy_config=strategy_config, setup="A", history_start=DAYS[0],
+    )
+    assert result["runs_with_stale_position_marks"] > 0
+    assert result["sharpe"] == {"p50": None, "p95": None}
+    assert result["expectancy"] == {"p50": None, "p95": None}
+    gate = vb.evaluate_gate(
+        setup="A", trades=200, expectancy=D("1"), sharpe=D("5"), max_drawdown=D("-0.01"), spy_sharpe=D("0"),
+        random_p95_sharpe=result["sharpe"]["p95"], missing_position_bars=0,
+    )
+    assert not gate.passed
+    assert [c.name for c in gate.checks if not c.passed] == ["sharpe_above_random_p95"]
+
+
+def test_a_clean_random_baseline_reports_no_stale_runs():
+    assert _random(runs=4)["runs_with_stale_position_marks"] == 0
+
+
 def test_no_strategy_signals_means_no_trades_and_no_percentiles():
     result = _random(counts={})
     assert result["runs_with_trades"] == 0

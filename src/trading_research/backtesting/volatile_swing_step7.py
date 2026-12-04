@@ -41,11 +41,16 @@ from ..strategies.earnings_surprise import EarningsSurpriseError
 from ..analysis.screener import load_screening_config
 from .alpaca_history import AlpacaHistoricalDataProvider, read_snapshot
 from .intraday_gap_step7 import (
+    STATUS_COMMITTED,
+    STATUS_PENDING,
     Step7Error,
+    _refuse_different,
     commit_run,
     committed_revision,
     file_sha256,
+    ledger_lock,
     ledger_path,
+    read_ledger,
     reserve_run,
     write_json,
 )
@@ -106,7 +111,7 @@ GRID_FIELDS = (
 __all__ = [
     "Step7Error", "ledger_path", "file_sha256", "grid_points", "select_winners", "build_tuning_summary",
     "frozen_template", "tuning_markdown", "write_tuning_outputs", "strategy_config_sha256",
-    "load_frozen_parameters", "run_in_sample_sweep", "run_out_of_sample", "reserve_oos_run", "commit_oos_run",
+    "load_frozen_parameters", "run_in_sample_sweep", "run_out_of_sample", "reserve_oos_run", "reserve_oos_runs", "commit_oos_run",
     "candidate_symbols", "main",
 ]
 
@@ -257,10 +262,14 @@ def tuning_markdown(summary: Mapping[str, Any]) -> str:
 
 
 def write_tuning_outputs(summary: Mapping[str, Any], report_dir: Path | str) -> dict[str, str | None]:
-    """Write the summary JSON and Markdown, and the freeze template only when there is a winner."""
+    """Write the summary JSON and Markdown, and the freeze template only when there is a winner.
+
+    A template left in a reused directory by an earlier sweep is deleted before anything is written, so a
+    sweep with no winner can never leave obsolete parameters behind for the runbook's copy step."""
     directory = Path(report_dir)
     summary_json = directory / SUMMARY_JSON_NAME
     summary_md = directory / SUMMARY_MARKDOWN_NAME
+    (directory / TEMPLATE_NAME).unlink(missing_ok=True)
     write_json(summary_json, summary)
     summary_md.write_text(tuning_markdown(summary), encoding="utf-8")
     template = frozen_template(summary)
@@ -561,6 +570,46 @@ def commit_oos_run(frozen_path: Path, setup: str, entry: Mapping[str, Any]) -> N
     commit_run(frozen_path, setup, entry, schema=LEDGER_SCHEMA)
 
 
+def reserve_oos_runs(frozen_path: Path, entries: Mapping[str, Mapping[str, Any]]) -> tuple[str, ...]:
+    """Claim every setup's single out-of-sample run in one locked step and return the setups still to commit.
+
+    A setup with no entry is reserved. A pending entry with the identical run ID is an interrupted run and may
+    complete. A committed entry with the identical run ID is accepted only while another setup of the same run
+    is still pending or new: that is the same experiment interrupted between its per-setup commits, and it
+    stays committed (it is not committed again). Everything else is refused: a different run ID for any setup,
+    or every setup already committed (the run happened; the gate allows one). Nothing is written on refusal."""
+    if not entries:
+        raise Step7Error("OOS_LEDGER_INVALID", "an out-of-sample run needs at least one setup")
+    for setup, entry in entries.items():
+        run_id = entry.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise Step7Error("OOS_LEDGER_INVALID", f"the out-of-sample reservation for {setup} needs a run_id")
+    with ledger_lock(frozen_path):
+        doc = read_ledger(frozen_path, schema=LEDGER_SCHEMA)
+        runs = doc["runs"]
+        to_commit: list[str] = []
+        for setup, entry in entries.items():
+            prior = runs.get(setup)
+            if prior is None:
+                to_commit.append(setup)
+                continue
+            if prior.get("run_id") != entry["run_id"]:
+                raise _refuse_different(setup, prior)
+            if prior.get("status", STATUS_COMMITTED) == STATUS_PENDING:
+                to_commit.append(setup)
+        if not to_commit:
+            setup = next(iter(entries))
+            raise _refuse_different(setup, runs[setup])
+        changed = False
+        for setup in to_commit:
+            if setup not in runs:
+                runs[setup] = {**dict(entries[setup]), "status": STATUS_PENDING}
+                changed = True
+        if changed:
+            write_json(ledger_path(frozen_path), doc)
+    return tuple(to_commit)
+
+
 # -- the single out-of-sample run ----------------------------------------------------------------------------------
 
 
@@ -621,9 +670,9 @@ def run_out_of_sample(
             "run_id": run_id, "config_id": config_id, "frozen_parameters_sha256": frozen.sha256,
             "frozen_parameters_commit": frozen.commit, "strategy_config_sha256": frozen.strategy_config_sha256,
         }
-    # Reserve every setup before running or publishing anything; the first refusal stops the run.
-    for setup, entry in entries.items():
-        reserve_oos_run(frozen.path, setup, entry)
+    # Reserve every setup in one locked step before running or publishing anything; any refusal stops the run.
+    # An identical run interrupted between its per-setup commits completes only the setups still pending.
+    to_commit = reserve_oos_runs(frozen.path, entries)
 
     report = run_volatile_swing_report(
         strategy_config_path=strategy_config_path, symbols=names, in_sample=frozen.in_sample,
@@ -643,7 +692,8 @@ def run_out_of_sample(
     summary: dict[str, Any] = {}
     for setup, entry in entries.items():
         verdict = report["gate"][setup]["verdict"]
-        commit_oos_run(frozen.path, setup, {**entry, "verdict": verdict, "report_sha256": report_sha})
+        if setup in to_commit:
+            commit_oos_run(frozen.path, setup, {**entry, "verdict": verdict, "report_sha256": report_sha})
         summary[setup] = {
             "run_id": entry["run_id"], "config_id": entry["config_id"], "verdict": verdict,
             "trades": report["setups"][setup]["trades"],
