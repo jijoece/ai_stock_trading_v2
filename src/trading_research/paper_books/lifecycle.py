@@ -22,7 +22,8 @@ Processing order (fixed, matches docs/milestone-9.md Section 7):
        8.1's `scheduled_integration.integrate_scheduled_cycle_into_paper_books`
        unchanged — this module never re-implements entry sizing)
     3. Process existing pending orders (fill / expire / remain pending)
-    4. Evaluate exits for open positions (deterministic `exit_policy`)
+    4. Evaluate exits for open positions (deterministic `exit_policy`; a position
+       opened by a research strategy with its own book uses `strategy_exits`)
     5. Persist exit decisions
     6. Create eligible SELL intents
     7. Simulate eligible fills
@@ -40,22 +41,31 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
 from ..storage import paper_books_repositories as repo
 from ..storage import strategy_bridge_repositories as strategy_bridge_repo
+from ..storage import strategy_signals_repositories as strategy_signals_repo
 from ..storage import trading_repositories as trading_repo
 from ..storage.transactions import transaction
 from ..analysis.indicators import OHLCBar, average_true_range
-from . import cash_ledger, execution, metrics as metrics_module, positions, reconciliation, valuation
+from ..strategies.backtest_adapter import signal_exit_rule_from_signal
+from ..strategies.controls import PAPER_CAPABLE_RESEARCH_IDS
+from . import cash_ledger, execution, metrics as metrics_module, positions, reconciliation, strategy_exits, valuation
 from .config import PaperBooksConfiguration
 from .exit_policy import (
     DECISION_EXIT_MANUAL_REQUEST,
+    DECISION_EXIT_MAX_HOLDING_PERIOD,
     DECISION_EXIT_PARTIAL_PROFIT,
+    DECISION_EXIT_SIGNAL,
+    DECISION_EXIT_STOP_LOSS,
     DECISION_HOLD,
+    DECISION_SIGNAL_EXIT_PENDING,
     EXIT_DECISIONS,
+    EXIT_POLICY_VERSION,
+    PaperExitDecision,
     evaluate_exit_decision,
     is_reversal_recommendation,
     market_days_held,
@@ -74,6 +84,7 @@ from .models import (
 from .scheduled_integration import ScheduledIntegrationError, integrate_scheduled_cycle_into_paper_books
 from . import lifecycle_state as lifecycle_state_module
 from . import daily_risk as daily_risk_module, safety_pause
+from .strategy_bridge import signal_from_row
 
 LIFECYCLE_EXECUTION_VERSION = "paper-books-lifecycle-execution-v1"
 LIFECYCLE_RUN_VERSION = "paper-books-lifecycle-run-v1"
@@ -334,9 +345,86 @@ def _current_atr(price_provider: Any, symbol: str, as_of: datetime, period: int)
     return atr, f"{provider}:{symbol}:{bars[-1].session_date.isoformat()}"
 
 
+def _strategy_exit_decision(
+    conn, *, book_id: str, symbol: str, as_of: datetime, cfg: PaperBooksConfiguration, price_provider: Any,
+    price_selection, link, quantity: Decimal, opened_at: datetime, manual_request: dict | None,
+    costs: strategy_exits.StrategyExitCosts, failure_reasons: list[str],
+) -> tuple[PaperExitDecision, Decimal | None]:
+    """The exit decision for a position opened by a research strategy with its own book
+    (docs/volatile-swing-plan.md D9): the backtest's rules from `strategy_exits`, never the generic stop,
+    target, trailing, breakeven, partial or reversal rules. Returns the decision and, for a sale, the modelled
+    fill price."""
+    rule = None
+    row = strategy_signals_repo.load_strategy_signal(conn, link.strategy_evaluation_id)
+    try:
+        if row is None:
+            raise ValueError(f"signal {link.strategy_evaluation_id} is not stored")
+        rule = signal_exit_rule_from_signal(signal_from_row(row))
+        if rule is None:
+            raise ValueError("the signal carries no signal exit rule")
+    except (ValueError, RuntimeError) as exc:
+        # The stop and the time stop come from the link, so they still apply; the failure blocks new entries.
+        failure_reasons.append(f"book {book_id!r} {symbol}: signal exit rule unreadable: {exc}")
+
+    bars = ()
+    if price_provider is not None and hasattr(price_provider, "get_price_history"):
+        bars = price_provider.get_price_history(symbol, start=date.min, end=as_of.date(), as_of=as_of)
+    recorded = {
+        _parse_iso(item["as_of"]).date() for item in repo.list_exit_decisions(conn, book_id, symbol)
+        if item["decision"] == DECISION_SIGNAL_EXIT_PENDING and opened_at <= _parse_iso(item["as_of"]) <= as_of
+    }
+    stop = Decimal(link.strategy_stop)
+    replay = strategy_exits.replay_strategy_exit(
+        bars=bars, entry_session=opened_at.date(), as_of_session=as_of.date(), stop=stop,
+        maximum_holding_sessions=link.expected_holding_period, rule=rule, costs=costs,
+        recorded_signal_sessions=recorded,
+    )
+    if replay.exit is not None:
+        found = replay.exit
+        kind = {
+            strategy_exits.REASON_SIGNAL_EXIT: DECISION_EXIT_SIGNAL,
+            strategy_exits.REASON_MAXIMUM_HOLDING: DECISION_EXIT_MAX_HOLDING_PERIOD,
+        }.get(found.reason, DECISION_EXIT_STOP_LOSS)
+        return PaperExitDecision(
+            decision=kind, book_id=book_id, symbol=symbol, quantity=quantity,
+            reference_price=found.reference_price, policy_version=EXIT_POLICY_VERSION,
+            reasons=(
+                found.reason,
+                f"session {found.session.isoformat()}: sold at {found.fill_price} "
+                f"({found.reference_price} less slippage); signal stop {stop}",
+            ),
+        ), found.fill_price
+
+    # No automatic rule here (no cost basis or open date is passed): only the price checks and a manual request.
+    decision = evaluate_exit_decision(
+        book_id=book_id, symbol=symbol, position_quantity=quantity, cost_basis_per_share=None,
+        position_opened_at=None, as_of=as_of, reference_price=price_selection.price,
+        price_point_in_time_safe=price_selection.point_in_time_safe,
+        price_is_stale=price_selection.status == VALUATION_PARTIAL_STALE_PRICE,
+        stop_loss_percent=cfg.lifecycle.exits.stop_loss_percent,
+        profit_target_percent=cfg.lifecycle.exits.profit_target_percent,
+        maximum_holding_market_days=link.expected_holding_period, exit_on_recommendation_reversal=False,
+        manual_request=manual_request,
+    )
+    if decision.decision == DECISION_EXIT_MANUAL_REQUEST:
+        assert decision.reference_price is not None
+        return decision, costs.fill_price(decision.reference_price)
+    if decision.decision == DECISION_HOLD and replay.signal_exit_pending:
+        return replace(
+            decision, decision=DECISION_SIGNAL_EXIT_PENDING,
+            reasons=(
+                strategy_exits.REASON_SIGNAL_EXIT,
+                "the signal exit rule is true on a completed close; sells at the next session's open "
+                "unless that session reaches the stop first",
+            ),
+        ), None
+    return decision, None
+
+
 def _evaluate_exits(
     conn, *, book_id: str, as_of: datetime, cfg: PaperBooksConfiguration, price_provider: Any,
-    clock: Callable[[], datetime], lifecycle_run_id: str,
+    clock: Callable[[], datetime], lifecycle_run_id: str, costs: strategy_exits.StrategyExitCosts,
+    failure_reasons: list[str],
 ) -> tuple[list[dict], int, int]:
     """docs/milestone-9.md Sections 2-5: deterministic exit evaluation for
     every open long position, persisted exit decisions, and eligible SELL
@@ -372,95 +460,113 @@ def _evaluate_exits(
         manual_requests = repo.list_unconsumed_manual_exit_requests(conn, book_id, symbol)
         manual_request = manual_requests[0] if manual_requests else None
 
-        reversal_recommendation = None
-        if cfg.lifecycle.exits.exit_on_recommendation_reversal and position_opened_at is not None:
-            candidates = trading_repo.list_recommendations_by_symbol_since(
-                conn, symbol, position_opened_at.isoformat(), as_of.isoformat(),
-            )
-            reversal_recommendation = next((r for r in candidates if is_reversal_recommendation(r)), None)
-
-        lifecycle_state = None
-        partial_stage_id = None
-        partial_quantity = None
-        lifecycle_row = repo.latest_position_lifecycle_state(conn, book_id, symbol)
-        if lifecycle_row is not None:
-            lifecycle_state = lifecycle_state_module.lifecycle_state_from_row(lifecycle_row)
-            current_atr, source_id = _current_atr(
-                price_provider, symbol, as_of, lifecycle_state.atr_period,
-            )
-            transition = lifecycle_state_module.advance_lifecycle_state(
-                replace(lifecycle_state, remaining_quantity=Decimal(pos["quantity"])),
-                as_of=as_of, reference_price=price_selection.price,
-                price_is_stale=price_is_stale,
-                price_point_in_time_safe=price_selection.point_in_time_safe,
-                current_atr=current_atr, source_market_data_id=source_id,
-                breakeven_enabled=cfg.lifecycle.breakeven.enabled,
-                breakeven_activation_r_multiple=cfg.lifecycle.breakeven.activation_r_multiple,
-                breakeven_offset_bps=cfg.lifecycle.breakeven.offset_bps,
-                trailing_enabled=cfg.lifecycle.trailing_stop.enabled,
-                trailing_activation_r_multiple=cfg.lifecycle.trailing_stop.activation_r_multiple,
-                trailing_atr_multiple=cfg.lifecycle.trailing_stop.atr_multiple,
-            )
-            lifecycle_state = transition.state
-            event_id = "pb-lifecycle-event-" + hashlib.sha256(
-                f"{transition.previous_state_id}:{transition.state.lifecycle_state_id}".encode()
-            ).hexdigest()[:40]
-            with transaction(conn):
-                repo.save_position_lifecycle_state(conn, transition.state, commit=False)
-                repo.save_lifecycle_state_event(
-                    conn, lifecycle_event_id=event_id, book_id=book_id, symbol=symbol,
-                    previous_state_id=transition.previous_state_id,
-                    resulting_state_id=transition.state.lifecycle_state_id,
-                    event_type="STOP_EVALUATION", complete=transition.complete,
-                    reasons=transition.reasons, created_at=clock(), commit=False,
-                )
-            if cfg.lifecycle.partial_profit.enabled:
-                eligible = lifecycle_state_module.next_partial_stage(
-                    state=lifecycle_state, current_r_multiple=transition.current_r_multiple,
-                    stages=cfg.lifecycle.partial_profit.stages,
-                    available_unreserved_quantity=Decimal(pos["available_quantity"]),
-                    minimum_remaining_quantity=cfg.lifecycle.partial_profit.minimum_remaining_quantity,
-                )
-                if eligible is not None:
-                    partial_stage_id, partial_quantity = eligible
-
-        # A position opened from a strategy signal is exited by that signal's
-        # own stop, target and holding period, not the generic ones
-        # (docs/paper-testing-plan.md Phase 3, gap 5), but only when that one
-        # signal opened every open lot of the symbol: exits sell the whole
-        # symbol-level quantity, so mixed provenance (an unlinked lot, or lots
-        # from different signals) falls back to the generic inputs. Every other
-        # position keeps the generic inputs unchanged.
-        maximum_holding_market_days = cfg.lifecycle.exits.maximum_holding_market_days
-        current_stop_price = lifecycle_state.current_stop_price if lifecycle_state else None
-        initial_target_price = lifecycle_state.initial_target_price if lifecycle_state else None
         strategy_link = strategy_bridge_repo.exclusive_link_for_open_position(conn, book_id, symbol)
-        if strategy_link is not None:
-            maximum_holding_market_days = strategy_link.expected_holding_period
-            strategy_stop = Decimal(strategy_link.strategy_stop)
-            current_stop_price = strategy_stop if current_stop_price is None else max(strategy_stop, current_stop_price)
-            if strategy_link.strategy_target is not None:
-                initial_target_price = Decimal(strategy_link.strategy_target)
+        backtest_matched = strategy_link is not None and strategy_link.strategy_id in PAPER_CAPABLE_RESEARCH_IDS
+        lifecycle_state = None
+        modelled_fill_price = None
+        if backtest_matched:
+            assert strategy_link is not None and position_opened_at is not None  # a link comes from an open lot
+            decision, modelled_fill_price = _strategy_exit_decision(
+                conn, book_id=book_id, symbol=symbol, as_of=as_of, cfg=cfg, price_provider=price_provider,
+                price_selection=price_selection, link=strategy_link, quantity=Decimal(pos["quantity"]),
+                opened_at=position_opened_at, manual_request=manual_request, costs=costs,
+                failure_reasons=failure_reasons,
+            )
+        else:
+            reversal_recommendation = None
+            if cfg.lifecycle.exits.exit_on_recommendation_reversal and position_opened_at is not None:
+                candidates = trading_repo.list_recommendations_by_symbol_since(
+                    conn, symbol, position_opened_at.isoformat(), as_of.isoformat(),
+                )
+                reversal_recommendation = next((r for r in candidates if is_reversal_recommendation(r)), None)
 
-        decision = evaluate_exit_decision(
-            book_id=book_id, symbol=symbol, position_quantity=Decimal(pos["quantity"]),
-            cost_basis_per_share=cost_basis_per_share, position_opened_at=position_opened_at, as_of=as_of,
-            reference_price=price_selection.price, price_point_in_time_safe=price_selection.point_in_time_safe,
-            price_is_stale=price_is_stale, stop_loss_percent=cfg.lifecycle.exits.stop_loss_percent,
-            profit_target_percent=cfg.lifecycle.exits.profit_target_percent,
-            maximum_holding_market_days=maximum_holding_market_days,
-            exit_on_recommendation_reversal=cfg.lifecycle.exits.exit_on_recommendation_reversal,
-            reversal_recommendation=reversal_recommendation, manual_request=manual_request,
-            current_stop_price=current_stop_price, initial_target_price=initial_target_price,
-            trailing_stop_active=lifecycle_state.trailing_stop_active if lifecycle_state else False,
-            breakeven_active=lifecycle_state.breakeven_active if lifecycle_state else False,
-            partial_stage_id=partial_stage_id, partial_close_quantity=partial_quantity,
-            strategy_managed_exits=strategy_link is not None,
-        )
+            partial_stage_id = None
+            partial_quantity = None
+            lifecycle_row = repo.latest_position_lifecycle_state(conn, book_id, symbol)
+            if lifecycle_row is not None:
+                lifecycle_state = lifecycle_state_module.lifecycle_state_from_row(lifecycle_row)
+                current_atr, source_id = _current_atr(
+                    price_provider, symbol, as_of, lifecycle_state.atr_period,
+                )
+                transition = lifecycle_state_module.advance_lifecycle_state(
+                    replace(lifecycle_state, remaining_quantity=Decimal(pos["quantity"])),
+                    as_of=as_of, reference_price=price_selection.price,
+                    price_is_stale=price_is_stale,
+                    price_point_in_time_safe=price_selection.point_in_time_safe,
+                    current_atr=current_atr, source_market_data_id=source_id,
+                    breakeven_enabled=cfg.lifecycle.breakeven.enabled,
+                    breakeven_activation_r_multiple=cfg.lifecycle.breakeven.activation_r_multiple,
+                    breakeven_offset_bps=cfg.lifecycle.breakeven.offset_bps,
+                    trailing_enabled=cfg.lifecycle.trailing_stop.enabled,
+                    trailing_activation_r_multiple=cfg.lifecycle.trailing_stop.activation_r_multiple,
+                    trailing_atr_multiple=cfg.lifecycle.trailing_stop.atr_multiple,
+                )
+                lifecycle_state = transition.state
+                event_id = "pb-lifecycle-event-" + hashlib.sha256(
+                    f"{transition.previous_state_id}:{transition.state.lifecycle_state_id}".encode()
+                ).hexdigest()[:40]
+                with transaction(conn):
+                    repo.save_position_lifecycle_state(conn, transition.state, commit=False)
+                    repo.save_lifecycle_state_event(
+                        conn, lifecycle_event_id=event_id, book_id=book_id, symbol=symbol,
+                        previous_state_id=transition.previous_state_id,
+                        resulting_state_id=transition.state.lifecycle_state_id,
+                        event_type="STOP_EVALUATION", complete=transition.complete,
+                        reasons=transition.reasons, created_at=clock(), commit=False,
+                    )
+                if cfg.lifecycle.partial_profit.enabled:
+                    eligible = lifecycle_state_module.next_partial_stage(
+                        state=lifecycle_state, current_r_multiple=transition.current_r_multiple,
+                        stages=cfg.lifecycle.partial_profit.stages,
+                        available_unreserved_quantity=Decimal(pos["available_quantity"]),
+                        minimum_remaining_quantity=cfg.lifecycle.partial_profit.minimum_remaining_quantity,
+                    )
+                    if eligible is not None:
+                        partial_stage_id, partial_quantity = eligible
+
+            # A position opened from a strategy signal is exited by that signal's
+            # own stop, target and holding period, not the generic ones
+            # (docs/paper-testing-plan.md Phase 3, gap 5), but only when that one
+            # signal opened every open lot of the symbol: exits sell the whole
+            # symbol-level quantity, so mixed provenance (an unlinked lot, or lots
+            # from different signals) falls back to the generic inputs. Every other
+            # position keeps the generic inputs unchanged.
+            maximum_holding_market_days = cfg.lifecycle.exits.maximum_holding_market_days
+            current_stop_price = lifecycle_state.current_stop_price if lifecycle_state else None
+            initial_target_price = lifecycle_state.initial_target_price if lifecycle_state else None
+            if strategy_link is not None:
+                maximum_holding_market_days = strategy_link.expected_holding_period
+                strategy_stop = Decimal(strategy_link.strategy_stop)
+                current_stop_price = (
+                    strategy_stop if current_stop_price is None else max(strategy_stop, current_stop_price)
+                )
+                if strategy_link.strategy_target is not None:
+                    initial_target_price = Decimal(strategy_link.strategy_target)
+
+            decision = evaluate_exit_decision(
+                book_id=book_id, symbol=symbol, position_quantity=Decimal(pos["quantity"]),
+                cost_basis_per_share=cost_basis_per_share, position_opened_at=position_opened_at, as_of=as_of,
+                reference_price=price_selection.price, price_point_in_time_safe=price_selection.point_in_time_safe,
+                price_is_stale=price_is_stale, stop_loss_percent=cfg.lifecycle.exits.stop_loss_percent,
+                profit_target_percent=cfg.lifecycle.exits.profit_target_percent,
+                maximum_holding_market_days=maximum_holding_market_days,
+                exit_on_recommendation_reversal=cfg.lifecycle.exits.exit_on_recommendation_reversal,
+                reversal_recommendation=reversal_recommendation, manual_request=manual_request,
+                current_stop_price=current_stop_price, initial_target_price=initial_target_price,
+                trailing_stop_active=lifecycle_state.trailing_stop_active if lifecycle_state else False,
+                breakeven_active=lifecycle_state.breakeven_active if lifecycle_state else False,
+                partial_stage_id=partial_stage_id, partial_close_quantity=partial_quantity,
+                strategy_managed_exits=strategy_link is not None,
+            )
         exit_decision_id = _exit_decision_id(book_id, symbol, as_of, decision.policy_version)
+        # A backtest-matched sale closes the whole position, so a request made against it is consumed with it
+        # even when a bar exit came first; left open it would sell the symbol's next position.
         manual_request_id = (
             manual_request["manual_exit_request_id"]
-            if manual_request is not None and decision.decision == DECISION_EXIT_MANUAL_REQUEST else None
+            if manual_request is not None and (
+                decision.decision == DECISION_EXIT_MANUAL_REQUEST
+                or (backtest_matched and decision.decision in EXIT_DECISIONS)
+            ) else None
         )
         repo.save_exit_decision(
             conn, exit_decision_id=exit_decision_id, book_id=book_id, symbol=symbol, as_of=as_of, decision=decision,
@@ -472,7 +578,10 @@ def _evaluate_exits(
         })
 
         if decision.decision not in EXIT_DECISIONS:
-            outcome = EXIT_OUTCOME_NO_ACTION if decision.decision == DECISION_HOLD else EXIT_OUTCOME_SKIPPED
+            outcome = (
+                EXIT_OUTCOME_NO_ACTION if decision.decision in (DECISION_HOLD, DECISION_SIGNAL_EXIT_PENDING)
+                else EXIT_OUTCOME_SKIPPED
+            )
             _save_symbol_result(
                 conn, lifecycle_run_id=lifecycle_run_id, book_id=book_id, symbol=symbol, stage=STAGE_EXIT,
                 outcome=outcome, reasons=decision.reasons, exit_decision_id=exit_decision_id, clock=clock,
@@ -489,7 +598,9 @@ def _evaluate_exits(
             )
             continue
 
-        limit_price = decision.reference_price
+        external = cfg.external_broker.enabled and book_id in cfg.external_broker.enabled_book_ids
+        # A modelled backtest-matched fill is its own limit, so the local simulator cannot hold it back.
+        limit_price = decision.reference_price if modelled_fill_price is None or external else modelled_fill_price
         if limit_price is None:
             raise LifecycleError("an exit decision cannot create an order without a reference price")
         notional = quantity * limit_price
@@ -505,7 +616,7 @@ def _evaluate_exits(
             notional_usd=notional, time_in_force="DAY", as_of=as_of, risk_decision_id=exit_decision_id,
             portfolio_snapshot_id=snap.snapshot_id, config_hash=cfg.config_hash, created_at=now,
         )
-        if cfg.external_broker.enabled and book_id in cfg.external_broker.enabled_book_ids:
+        if external:
             repo.save_order_intent(conn, intent)
             repo.enqueue_external_submission(
                 conn,
@@ -521,7 +632,13 @@ def _evaluate_exits(
                 exit_decision_id=exit_decision_id, paper_order_intent_id=intent_id, clock=clock,
             )
             continue
-        market_input = _build_market_simulation_input(price_selection)
+        # The modelled price already carries the backtest's exit slippage, so the simulator adds none.
+        market_input = (
+            _build_market_simulation_input(price_selection) if modelled_fill_price is None
+            else execution.MarketSimulationInput(
+                bid=modelled_fill_price, ask=modelled_fill_price, slippage_bps=Decimal("0"),
+            )
+        )
         if market_input is None:
             repo.save_order_intent(conn, intent)
             orders_created += 1
@@ -587,8 +704,13 @@ def _evaluate_exits(
 def run_paper_book_lifecycle(
     conn, *, as_of: datetime, paper_books_config: PaperBooksConfiguration, price_provider: Any = None,
     integrate_cycle_ids: tuple[str, ...] = (), experiment_policy: str = "BOTH_SEPARATE_PAPER_BOOKS",
-    clock: Callable[[], datetime] | None = None,
+    clock: Callable[[], datetime] | None = None, resume_rebases_drawdown_peak: bool = False,
+    strategy_exit_costs: strategy_exits.StrategyExitCosts | None = None,
 ) -> PaperBookLifecycleResult:
+    """`resume_rebases_drawdown_peak` (default off) is for a book whose drawdown breaker the operator
+    re-arms by resuming it; see `daily_risk.calculate_and_persist_daily_risk_state`.
+    `strategy_exit_costs` is the exit slippage of backtest-matched positions (`strategy_exits`); the
+    default is the plan's 10 bps a side, doubled on stops."""
     if clock is None:
         # Anchored to `as_of`, never wall-clock `now()` — this module's own
         # "no implicit current-time" / "explicit as_of" contract applies to
@@ -650,6 +772,8 @@ def run_paper_book_lifecycle(
                 decisions, created, filled_exits = _evaluate_exits(
                     conn, book_id=book_id, as_of=as_of, cfg=cfg, price_provider=price_provider, clock=clock,
                     lifecycle_run_id=lifecycle_run_id,
+                    costs=strategy_exit_costs or strategy_exits.StrategyExitCosts(),
+                    failure_reasons=failure_reasons,
                 )
                 exit_decisions_total.extend(decisions)
                 exit_orders_created_total += created
@@ -670,6 +794,9 @@ def run_paper_book_lifecycle(
                         conn, book_id=book_id, market_date=as_of.date(), as_of=as_of,
                         config_hash=cfg.config_hash,
                         require_reconciled=cfg.risk.require_reconciled_risk_state,
+                        resume_rebases_peak_at_drawdown=(
+                            cfg.risk.max_drawdown_fraction if resume_rebases_drawdown_peak else None
+                        ),
                     )
                     if risk_state.daily_loss_fraction <= -cfg.risk.max_daily_loss_fraction:
                         safety_pause.pause_for_risk_state(

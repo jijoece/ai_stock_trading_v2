@@ -22,7 +22,13 @@
     "src/trading_research/storage/schema_version.py",
     "src/trading_research/storage/shadow_operations_repositories.py",
     "src/trading_research/evidence_providers/health.py",
-    "src/trading_research/evidence_providers/persistence.py"
+    "src/trading_research/evidence_providers/persistence.py",
+    "src/trading_research/strategies/controls.py",
+    "src/trading_research/paper_books/daily_risk.py",
+    "src/trading_research/paper_books/strategy_exits.py",
+    "src/trading_research/paper_books/attached_order_manager.py",
+    "src/trading_research/paper_books/overnight_gtc_check.py",
+    "src/trading_research/runtime/client/attached_client.py"
   ],
   "venvPath": ".",
   "venv": ".venv",

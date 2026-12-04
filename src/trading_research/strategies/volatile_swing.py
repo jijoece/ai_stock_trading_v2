@@ -1,6 +1,6 @@
 """volatile_swing deterministic candidate scanner (docs/volatile-swing-plan.md Step 2).
 
-Research / backtest only: long-only, daily bars, two pre-registered setups.
+Unvalidated research strategy: long-only, daily bars, two pre-registered setups.
 
 * Setup A (4.2): RSI(2) below `setup_a_rsi2_entry`, OR the close below the lower 20-session Bollinger
   band (2 population standard deviations). Signal exit: close above the `setup_a_exit_sma_days` SMA.
@@ -163,7 +163,23 @@ def earnings_blocks_entry(session: date, earnings_dates: Iterable[date], maximum
     return any(session <= day <= end for day in earnings_dates)
 
 
-# ---- sizing and slots (pure) ------------------------------------------------------------------
+def earnings_window_evidence(session: date, earnings_dates: Iterable[date], maximum_holding_days: int) -> dict:
+    """The recorded report dates the earnings guard reads for one signal session, as ISO text: the last
+    report before the session, every report inside the holding window, and the first one after it.
+    A report outside those three cannot change the guard's verdict, so a record that binds this (and
+    nothing wider) conflicts when the guard's inputs are revised but not when a later quarter is appended."""
+    end = _holding_window_end(session, maximum_holding_days)
+    recorded = sorted(set(earnings_dates))
+    before = [day for day in recorded if day < session]
+    after = [day for day in recorded if day > end]
+    return {
+        "previous": before[-1].isoformat() if before else None,
+        "inside": [day.isoformat() for day in recorded if session <= day <= end],
+        "following": after[0].isoformat() if after else None,
+    }
+
+
+# ---- sizing and slots (pure)------------------------------------------------------------------
 
 def position_size(
     equity: Decimal, limit: Decimal, stop: Decimal, *,

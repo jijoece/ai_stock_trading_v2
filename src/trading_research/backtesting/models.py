@@ -120,6 +120,22 @@ class SignalExitRule:
             raise BacktestError(f"unknown signal exit kind {self.kind!r}; expected one of {SIGNAL_EXIT_KINDS}")
 
 
+def signal_exit_holds(rule: SignalExitRule, bars, index: int) -> bool:
+    """Whether `rule` is true on the close of `bars[index]`, reading only that bar and the ones before it.
+
+    `bars` is one symbol's series in session order; only `.close` is read. The backtest engine and the paper
+    lifecycle both call this, so a close-based exit means the same thing in each."""
+    close = bars[index].close
+    if rule.kind == "close_at_or_above_level":
+        assert rule.level is not None
+        return close >= rule.level
+    assert rule.sma_days is not None
+    if index + 1 < rule.sma_days:
+        return False
+    window = bars[index + 1 - rule.sma_days:index + 1]
+    return close > sum((item.close for item in window), Decimal("0")) / Decimal(rule.sma_days)
+
+
 @dataclass(frozen=True)
 class EntrySignal:
     signal_id: str

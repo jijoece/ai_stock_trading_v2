@@ -35,6 +35,7 @@ from ..storage.transactions import transaction
 from ..strategies.config import ACTIVATION_STAGES
 from ..strategies.controls import (
     MINIMUM_PAPER_STAGE,
+    PAPER_CAPABLE_RESEARCH_IDS,
     STRATEGY_MODE_PAPER,
     StrategyControls,
     signal_expires_at,
@@ -64,6 +65,7 @@ from .models import (
 RECOMMENDATION_VERSION = "strategy-recommendation-v1"
 # The share of net liquidation value put at risk between the signal's limit and
 # its own stop. The same fraction `scheduled_integration` sizes ATR plans with.
+# A book whose `risk.allocation.max_risk_per_trade_fraction` is lower sizes from that instead.
 RISK_FRACTION = Decimal("0.01")
 MINIMUM_PENDING_EXPIRY_MARKET_DAYS = 2
 # How many times one signal's risk decision is recomputed after another writer changed the book's
@@ -80,6 +82,7 @@ OUTCOME_SKIPPED_STRATEGY_NOT_ENABLED = "SKIPPED_STRATEGY_NOT_ENABLED_FOR_PAPER"
 OUTCOME_SKIPPED_SYMBOL_NOT_ALLOWED = "SKIPPED_SYMBOL_NOT_IN_STRATEGY_ALLOWLIST"
 OUTCOME_SKIPPED_EXPIRED = "SKIPPED_SIGNAL_EXPIRED"
 OUTCOME_SKIPPED_OUT_OF_ORDER = "SKIPPED_SIGNAL_OUT_OF_ORDER"
+OUTCOME_SKIPPED_SYMBOL_HELD = "SKIPPED_SYMBOL_ALREADY_HELD_OR_PENDING"
 
 
 class StrategyBridgeError(RuntimeError):
@@ -105,9 +108,12 @@ class StrategyEntryOutcome:
 
 
 def _controls_for(controls: Mapping[str, StrategyControls] | None, strategy_id: str) -> StrategyControls | None:
-    """The strategy's controls. No mapping means the paper-mode defaults; a mapping that lacks the strategy
-    means the strategy is not enabled (fails closed)."""
+    """The strategy's controls. No mapping means the paper-mode defaults, except for a paper-capable research
+    strategy, which must be configured explicitly; a mapping that lacks the strategy means the strategy is
+    not enabled (both fail closed)."""
     if controls is None:
+        if strategy_id in PAPER_CAPABLE_RESEARCH_IDS:
+            return None
         return StrategyControls(strategy_id=strategy_id, mode=STRATEGY_MODE_PAPER, activation_stage=MINIMUM_PAPER_STAGE)
     return controls.get(strategy_id)
 
@@ -243,6 +249,23 @@ def _pending_symbol_notional(conn, book_id: str, symbol: str) -> Decimal:
     )
 
 
+def _sizing_risk_fraction(cfg: PaperBooksConfiguration) -> Decimal:
+    """The share of equity the proposed quantity puts at risk: the book's per-trade budget when it is
+    below `RISK_FRACTION`, otherwise `RISK_FRACTION`. A book can only size smaller this way."""
+    per_trade = cfg.risk.allocation.max_risk_per_trade_fraction
+    return RISK_FRACTION if per_trade is None else min(RISK_FRACTION, per_trade)
+
+
+def _holds_or_awaits(conn, book_id: str, symbol: str) -> bool:
+    if any(position["symbol"] == symbol for position in pb_repo.list_positions(conn, book_id, open_only=True)):
+        return True
+    return any(
+        order["symbol"] == symbol and order["side"] == ORDER_SIDE_BUY
+        and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
+        for order in pb_repo.list_order_intents(conn, book_id)
+    )
+
+
 def _risk_state_fingerprint(conn, book_id: str) -> tuple:
     """Everything a risk decision reads that another writer can change: cash movements, orders, fills, pauses."""
     counts = tuple(
@@ -255,7 +278,8 @@ def _risk_state_fingerprint(conn, book_id: str) -> tuple:
 def create_strategy_entry_intents(
     conn, *, strategy_rows: list, as_of: datetime, cfg: PaperBooksConfiguration, price_provider: Any,
     clock: Callable[[], datetime], experiment_policy: str = ep.BASELINE_ONLY, economic_events=None,
-    controls: Mapping[str, StrategyControls] | None = None,
+    controls: Mapping[str, StrategyControls] | None = None, preserve_row_order: bool = False,
+    one_entry_per_symbol: bool = False, resume_rebases_drawdown_peak: bool = False,
 ) -> list[StrategyEntryOutcome]:
     """Turn stored ELIGIBLE signal rows into risk-gated, pending paper order intents.
 
@@ -269,7 +293,12 @@ def create_strategy_entry_intents(
     one wins on every run. Each strategy's `controls` (mode, stage, symbol allowlist, budgets, signal
     validity) gate its signals; with `controls=None` every strategy gets the paper-mode defaults, and
     with a mapping a strategy missing from it is not enabled. A signal past its validity window, or
-    older than a signal of the same strategy and symbol the book already acted on, creates no intent."""
+    older than a signal of the same strategy and symbol the book already acted on, creates no intent.
+
+    Options for a strategy with its own book, all off by default: `preserve_row_order` handles the rows
+    in the order given (the strategy's own ranking); `one_entry_per_symbol` creates nothing for a symbol
+    the book already holds or has a pending BUY for; `resume_rebases_drawdown_peak` is passed to the
+    daily risk state."""
     book_id = validate_strategy_cycle_config(cfg, experiment_policy)
     book_def = cfg.book(book_id)
     book = cash_ledger.open_book(
@@ -280,12 +309,11 @@ def create_strategy_entry_intents(
 
     # Rebuild and verify every signal before anything is written, so a row that does not reproduce its
     # recorded identity stops the batch instead of leaving it half done.
-    prepared = sorted(
-        ((row, signal_from_row(row)) for row in strategy_rows),
-        key=lambda pair: (
+    prepared = [(row, signal_from_row(row)) for row in strategy_rows]
+    if not preserve_row_order:
+        prepared.sort(key=lambda pair: (
             signal_rank_key(pair[1]), pair[1].strategy_id, pair[1].symbol, pair[0]["strategy_evaluation_id"],
-        ),
-    )
+        ))
 
     for row, signal in prepared:
 
@@ -344,6 +372,8 @@ def create_strategy_entry_intents(
             reference_price = signal.limit_reference
             assert reference_price is not None  # guaranteed by build_strategy_order_intent_context / the contract
             observed_state = _risk_state_fingerprint(conn, book_id)
+            if one_entry_per_symbol and _holds_or_awaits(conn, book_id, signal.symbol):
+                return outcome(OUTCOME_SKIPPED_SYMBOL_HELD, "the book already holds or has a pending entry for the symbol")
             snap = valuation.build_portfolio_snapshot(
                 conn, book_id, as_of, price_provider=price_provider,
                 maximum_price_age_seconds=cfg.valuation.maximum_price_age_seconds,
@@ -366,7 +396,7 @@ def create_strategy_entry_intents(
             if portfolio.net_liquidation_value_usd is not None and portfolio.net_liquidation_value_usd > 0 \
                     and risk_per_share > 0:
                 quantity_hint = (
-                    portfolio.net_liquidation_value_usd * RISK_FRACTION / risk_per_share
+                    portfolio.net_liquidation_value_usd * _sizing_risk_fraction(cfg) / risk_per_share
                 ).to_integral_value(rounding=ROUND_FLOOR)
 
             daily_state = None
@@ -376,6 +406,9 @@ def create_strategy_entry_intents(
                     daily_state = daily_risk_module.calculate_and_persist_daily_risk_state(
                         conn, book_id=book_id, market_date=as_of.date(), as_of=as_of, config_hash=cfg.config_hash,
                         require_reconciled=cfg.risk.require_reconciled_risk_state,
+                        resume_rebases_peak_at_drawdown=(
+                            cfg.risk.max_drawdown_fraction if resume_rebases_drawdown_peak else None
+                        ),
                     )
                 except daily_risk_module.DailyRiskStateError:
                     daily_state = None

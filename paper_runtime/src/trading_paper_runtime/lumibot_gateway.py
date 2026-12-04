@@ -29,8 +29,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
+from typing import Any
 
+from .attached_orders import (
+    AttachedOrderPayload,
+    ExitOrderRequest,
+    OtoOrderRequest,
+    StopReplaceRequest,
+    StopReplaceResult,
+    check_exit_matches,
+    check_oto_matches,
+    check_replacement_matches,
+    check_stop_replacement,
+)
 from .configuration import RuntimeConfiguration
 from .errors import ErrorCode, RuntimeOperationError
 from .models import (
@@ -417,6 +430,316 @@ class LumiBotAlpacaPaperGateway:
             ),
             account_fingerprint=self.account_fingerprint(),
         )
+
+    # =====================================================================
+    # paper-runtime.v3 attached orders (docs/volatile-swing-plan.md Step 6B)
+    # =====================================================================
+    #
+    # Alpaca PAPER only. Every write re-proves the paper endpoint
+    # immediately before the call (not only at construction), so nothing
+    # here can reach a non-paper endpoint even if the client object were
+    # swapped. No bracket order is ever built: OTO with one stop-loss leg
+    # only (docs/alpaca-capability/README.md finding 5). These methods have
+    # not been run against the network; tests exercise request
+    # construction and response translation with fakes.
+
+    def _require_paper_write(self) -> None:
+        self._require_verified()
+        if not self._verify_paper_endpoint():
+            raise RuntimeOperationError(
+                ErrorCode.NOT_PAPER_MODE,
+                "Alpaca client endpoint is not the paper endpoint — refusing attached-order write",
+            )
+
+    def _client(self) -> Any:
+        """The alpaca-py TradingClient (untyped here: the SDK is imported
+        lazily and only inside this child process)."""
+        return self._api
+
+    def _lookup_by_client_id(self, client_order_id: str) -> Any | None:
+        try:
+            return self._client().get_order_by_client_id(client_order_id)
+        except Exception as exc:
+            if _is_authoritative_not_found(exc):
+                return None
+            raise RuntimeOperationError(
+                ErrorCode.BROKER_ERROR, "get_order_by_client_id failed", retryable=True,
+            ) from exc
+
+    def _read_nested(self, broker_order_id: str) -> Any | None:
+        """Nested read: an OTO parent carries its legs (finding 8)."""
+        from alpaca.trading.requests import GetOrderByIdRequest
+
+        try:
+            return self._client().get_order_by_id(broker_order_id, filter=GetOrderByIdRequest(nested=True))
+        except Exception as exc:
+            if _is_authoritative_not_found(exc):
+                return None
+            raise RuntimeOperationError(
+                ErrorCode.BROKER_ERROR, "get_order_by_id failed", retryable=True,
+            ) from exc
+
+    def _tree_or_unknown(self, broker_order_id: str, action: str) -> AttachedOrderPayload:
+        order = self._read_nested(broker_order_id)
+        if order is None:
+            raise RuntimeOperationError(
+                ErrorCode.SUBMISSION_UNKNOWN,
+                f"{action}: the broker accepted the request but the order {broker_order_id!r} cannot be "
+                "read back; reconcile with GET_ORDER_WITH_LEGS before any further action",
+                retryable=False,
+            )
+        return _order_to_attached(order)
+
+    def get_order_tree(
+        self, *, client_order_id: str | None = None, broker_order_id: str | None = None,
+    ) -> AttachedOrderPayload | None:
+        self._require_verified()
+        if (client_order_id is None) == (broker_order_id is None):
+            raise RuntimeOperationError(
+                ErrorCode.VALIDATION_FAILED, "give exactly one of client_order_id/broker_order_id",
+            )
+        if client_order_id is not None:
+            found = self._lookup_by_client_id(client_order_id)
+            if found is None:
+                return None
+            broker_order_id = str(found.id)
+        assert broker_order_id is not None
+        order = self._read_nested(broker_order_id)
+        return None if order is None else _order_to_attached(order)
+
+    def _submit_once(self, client_order_id: str, order_request: object, action: str) -> AttachedOrderPayload:
+        """Submit exactly once. On any exception, look the order up by its
+        client order id before deciding; never blind-retry."""
+        try:
+            order = self._client().submit_order(order_data=order_request)
+        except Exception as exc:
+            recovered = self._lookup_by_client_id(client_order_id)
+            if recovered is not None:
+                return self._tree_or_unknown(str(recovered.id), action)
+            if _http_status(exc) in _DEFINITIVE_REJECT_STATUSES:
+                raise RuntimeOperationError(
+                    ErrorCode.BROKER_REJECTED,
+                    f"{action} was rejected by the broker (HTTP {_http_status(exc)}): {_broker_message(exc)}",
+                    retryable=False,
+                ) from exc
+            raise RuntimeOperationError(
+                ErrorCode.SUBMISSION_UNKNOWN,
+                f"{action} outcome is unknown after the broker call; look the order up by client_order_id "
+                "before retrying — do not resubmit",
+                retryable=False,
+            ) from exc
+        return self._tree_or_unknown(str(order.id), action)
+
+    def submit_oto_order(self, request: OtoOrderRequest) -> AttachedOrderPayload:
+        self._require_paper_write()
+        self._validate_asset(request.symbol)
+        existing = self.get_order_tree(client_order_id=request.client_order_id)
+        if existing is not None:
+            check_oto_matches(existing, request)
+            return existing  # idempotent replay — never resubmit
+        return self._submit_once(request.client_order_id, build_oto_order_request(request), "submit_oto_order")
+
+    def submit_exit_order(self, request: ExitOrderRequest) -> AttachedOrderPayload:
+        self._require_paper_write()
+        self._validate_asset(request.symbol)
+        existing = self.get_order_tree(client_order_id=request.client_order_id)
+        if existing is not None:
+            check_exit_matches(existing, request)
+            return existing
+        return self._submit_once(request.client_order_id, build_exit_order_request(request), "submit_exit_order")
+
+    def cancel_attached_order(self, broker_order_id: str) -> AttachedOrderPayload:
+        self._require_paper_write()
+        current = self._read_nested(broker_order_id)
+        if current is None:
+            raise RuntimeOperationError(ErrorCode.UNKNOWN_ORDER, f"no known order {broker_order_id!r}")
+        payload = _order_to_attached(current)
+        if payload.broker_state == "replaced":
+            raise RuntimeOperationError(
+                ErrorCode.VALIDATION_FAILED,
+                f"order is already replaced (replaced_by={payload.replaced_by}); follow replaced_by",
+            )
+        if payload.is_terminal or payload.broker_state == "pending_cancel":
+            return payload
+        try:
+            # Cancelling an OTO parent cancels its held legs at the broker.
+            self._client().cancel_order_by_id(broker_order_id)
+        except Exception as exc:
+            if _http_status(exc) in _DEFINITIVE_REJECT_STATUSES:
+                raise RuntimeOperationError(
+                    ErrorCode.BROKER_REJECTED,
+                    f"cancel was refused by the broker (HTTP {_http_status(exc)}): {_broker_message(exc)}",
+                    retryable=False,
+                ) from exc
+            raise RuntimeOperationError(
+                ErrorCode.BROKER_TIMEOUT, "cancel outcome unknown; re-read the order before acting",
+                retryable=False,
+            ) from exc
+        return self._tree_or_unknown(broker_order_id, "cancel_attached_order")
+
+    def replace_stop_order(self, request: StopReplaceRequest) -> StopReplaceResult:
+        self._require_paper_write()
+        existing = self.get_order_tree(client_order_id=request.replacement_client_order_id)
+        if existing is not None:
+            check_replacement_matches(existing, request)
+            replaced = self.get_order_tree(broker_order_id=request.broker_order_id)
+            if replaced is None:
+                raise RuntimeOperationError(ErrorCode.UNKNOWN_ORDER, f"no known order {request.broker_order_id!r}")
+            return StopReplaceResult(replaced=replaced, replacement=existing)
+        target = self.get_order_tree(broker_order_id=request.broker_order_id)
+        if target is None:
+            raise RuntimeOperationError(ErrorCode.UNKNOWN_ORDER, f"no known order {request.broker_order_id!r}")
+        check_stop_replacement(target, request.stop_price)
+        try:
+            replacement = self._client().replace_order_by_id(
+                request.broker_order_id, order_data=build_stop_replace_request(request),
+            )
+        except Exception as exc:
+            recovered = self._lookup_by_client_id(request.replacement_client_order_id)
+            if recovered is None and _http_status(exc) in _DEFINITIVE_REJECT_STATUSES:
+                raise RuntimeOperationError(
+                    ErrorCode.BROKER_REJECTED,
+                    f"replace was refused by the broker (HTTP {_http_status(exc)}): {_broker_message(exc)}",
+                    retryable=False,
+                ) from exc
+            if recovered is None:
+                raise RuntimeOperationError(
+                    ErrorCode.SUBMISSION_UNKNOWN,
+                    "replace outcome is unknown; look up replacement_client_order_id before acting",
+                    retryable=False,
+                ) from exc
+            replacement = recovered
+        new_order = self._tree_or_unknown(str(replacement.id), "replace_stop_order")
+        old_order = self._tree_or_unknown(request.broker_order_id, "replace_stop_order")
+        return StopReplaceResult(replaced=old_order, replacement=new_order)
+
+
+# --- paper-runtime.v3 request construction / response translation ---------
+
+# HTTP statuses on which Alpaca definitively did not create (or change) the
+# order: 403 (for example 40310000 insufficient qty / buying power) and
+# 422 (unprocessable). Anything else — timeouts, 5xx, transport errors — is
+# an unknown outcome.
+_DEFINITIVE_REJECT_STATUSES = frozenset({400, 403, 422})
+
+_ORDER_CLASS_MAP = {"simple": "SIMPLE", "": "SIMPLE", "oto": "OTO"}
+_ORDER_TYPE_MAP = {"limit": "LIMIT", "market": "MARKET", "stop": "STOP"}
+
+
+def _raw(value: Any) -> Any:
+    return getattr(value, "value", value)
+
+
+def _http_status(exc: Exception) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _broker_message(exc: Exception) -> str:
+    # The broker's own message only (no request echo, never credentials);
+    # truncated so an unexpected body cannot flood the response line.
+    # alpaca-py's APIError.message parses the body and raises on non-JSON.
+    try:
+        message = getattr(exc, "message", None)
+    except Exception:
+        message = None
+    return str(message or type(exc).__name__)[:200]
+
+
+def build_oto_order_request(request: OtoOrderRequest) -> object:
+    """A GTC LIMIT BUY with one stop-loss leg. `order_class=OTO`, never
+    BRACKET; no take-profit leg; one time in force for every leg (A3)."""
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
+
+    if request.order_class != "OTO" or request.time_in_force != "GTC" or request.side != "BUY":
+        raise RuntimeOperationError(ErrorCode.VALIDATION_FAILED, "only a GTC OTO LIMIT BUY can be built")
+    return LimitOrderRequest(
+        symbol=request.symbol, qty=request.quantity, side=OrderSide.BUY, time_in_force=TimeInForce.GTC,
+        limit_price=float(Decimal(request.limit_price)), order_class=OrderClass.OTO,
+        stop_loss=StopLossRequest(stop_price=float(Decimal(request.stop_price))),
+        client_order_id=request.client_order_id, extended_hours=False,
+    )
+
+
+def build_exit_order_request(request: ExitOrderRequest) -> object:
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, StopOrderRequest
+
+    if request.side != "SELL":
+        raise RuntimeOperationError(ErrorCode.VALIDATION_FAILED, "an exit order must be a SELL")
+    common = dict(
+        symbol=request.symbol, qty=request.quantity, side=OrderSide.SELL,
+        time_in_force=TimeInForce.GTC if request.time_in_force == "GTC" else TimeInForce.DAY,
+        order_class=OrderClass.SIMPLE, client_order_id=request.client_order_id, extended_hours=False,
+    )
+    if request.order_type == "LIMIT" and request.limit_price is not None:
+        return LimitOrderRequest(limit_price=float(Decimal(request.limit_price)), **common)
+    if request.order_type == "STOP" and request.stop_price is not None:
+        return StopOrderRequest(stop_price=float(Decimal(request.stop_price)), **common)
+    if request.order_type == "MARKET":
+        return MarketOrderRequest(**common)
+    raise RuntimeOperationError(ErrorCode.VALIDATION_FAILED, f"cannot build a {request.order_type} exit")
+
+
+def build_stop_replace_request(request: StopReplaceRequest) -> object:
+    """Only the stop price changes; the broker assigns a new order id and
+    the request's client id names the replacement."""
+    from alpaca.trading.requests import ReplaceOrderRequest
+
+    return ReplaceOrderRequest(
+        stop_price=float(Decimal(request.stop_price)), client_order_id=request.replacement_client_order_id,
+    )
+
+
+def _order_to_attached(order: Any, parent_broker_order_id: str | None = None) -> AttachedOrderPayload:
+    """Translate one raw alpaca-py order (with nested legs) into the v3
+    contract, failing closed on any class, type or state it does not know.
+
+    Alpaca's order object does not report its parent, so a leg read on its
+    own (not through its parent) carries `parent_broker_order_id=None`;
+    legs are meant to be read through the parent."""
+    raw_status = _raw(getattr(order, "status", None))
+    raw_class = str(_raw(getattr(order, "order_class", None)) or "").lower()
+    raw_type = str(_raw(getattr(order, "type", None) or getattr(order, "order_type", None)) or "").lower()
+    if raw_class not in _ORDER_CLASS_MAP:
+        raise RuntimeOperationError(
+            ErrorCode.VALIDATION_FAILED, f"unsupported broker order class {raw_class!r} — fail closed",
+        )
+    if raw_type not in _ORDER_TYPE_MAP:
+        raise RuntimeOperationError(
+            ErrorCode.VALIDATION_FAILED, f"unsupported broker order type {raw_type!r} — fail closed",
+        )
+    broker_order_id = str(getattr(order, "id", "") or "")
+    raw_legs = getattr(order, "legs", None) or ()
+    legs = tuple(_order_to_attached(leg, broker_order_id) for leg in raw_legs)
+    replaces = getattr(order, "replaces", None)
+    replaced_by = getattr(order, "replaced_by", None)
+    raw_tif = getattr(order, "time_in_force", None)
+    # Raw broker values go to the payload unchanged; its `__post_init__` is
+    # the single fail-closed normalization boundary (a missing quantity,
+    # time in force or timestamp is refused there, never defaulted).
+    raw: Any = {
+        "quantity": getattr(order, "qty", None), "filled_quantity": getattr(order, "filled_qty", None),
+        "time_in_force": _raw(raw_tif) if raw_tif is not None else None,
+        "submitted_at": getattr(order, "submitted_at", None), "updated_at": getattr(order, "updated_at", None),
+    }
+    return AttachedOrderPayload(
+        broker_order_id=broker_order_id, client_order_id=str(getattr(order, "client_order_id", "") or ""),
+        parent_broker_order_id=parent_broker_order_id, order_class=_ORDER_CLASS_MAP[raw_class],
+        order_type=_ORDER_TYPE_MAP[raw_type], symbol=str(getattr(order, "symbol", "") or ""),
+        side=_raw(getattr(order, "side", None)),
+        quantity=raw["quantity"], filled_quantity=raw["filled_quantity"],
+        average_fill_price=getattr(order, "filled_avg_price", None),
+        limit_price=getattr(order, "limit_price", None), stop_price=getattr(order, "stop_price", None),
+        time_in_force=raw["time_in_force"],
+        status=_map_status(str(raw_status)), broker_state=str(raw_status),
+        submitted_at=raw["submitted_at"], updated_at=raw["updated_at"],
+        replaces=None if replaces is None else str(replaces),
+        replaced_by=None if replaced_by is None else str(replaced_by), legs=legs,
+    )
 
 
 def _book_from_client_order_id(client_order_id: str) -> str | None:

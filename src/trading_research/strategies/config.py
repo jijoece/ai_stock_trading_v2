@@ -23,6 +23,7 @@ from .controls import (
     BACKTEST_ONLY_STRATEGY_IDS,
     DEFAULT_SIGNAL_VALIDITY_SESSIONS,
     KNOWN_STRATEGY_IDS,
+    PAPER_CAPABLE_RESEARCH_IDS,
     STRATEGY_MODE_BACKTEST,
     STRATEGY_MODE_PAPER,
     StrategyControls,
@@ -126,7 +127,7 @@ VOLATILE_SWING_RANGE_EXITS = ("midpoint", "top")
 
 @dataclass(frozen=True)
 class VolatileSwingConfig:
-    """Research-only `volatile_swing` settings (docs/volatile-swing-plan.md section 4).
+    """`volatile_swing` research strategy settings (docs/volatile-swing-plan.md section 4).
 
     The first five fields are the tuning grid (plan 4.4); the rest are fixed by the plan. Costs and
     risk limits are carried here so the backtest engine can enforce them (Step 3); the scanner itself
@@ -226,9 +227,12 @@ class StrategyConfig:
     # Research-only strategies (BACKTEST_ONLY_STRATEGY_IDS). Kept apart from `controls` so no paper-path
     # consumer can ever see them; each is always mode "backtest".
     backtest_only_controls: dict[str, StrategyControls] = field(default_factory=dict)
+    # Paper-capable research strategies (PAPER_CAPABLE_RESEARCH_IDS), one entry each, mode "backtest" unless
+    # configured. Kept apart from `controls`: only a path that asks for them by name may use them.
+    research_controls: dict[str, StrategyControls] = field(default_factory=dict)
     # Optional section: None when `earnings_gap_intraday:` is absent from the file.
     earnings_gap_intraday: EarningsGapIntradayConfig | None = None
-    # Optional section: None when `volatile_swing:` is absent from the file. Research / backtest only.
+    # Optional section: None when `volatile_swing:` is absent from the file.
     volatile_swing: VolatileSwingConfig | None = None
 
     def controls_for(self, strategy_id: str) -> StrategyControls:
@@ -236,6 +240,12 @@ class StrategyConfig:
             return self.controls[strategy_id]
         except KeyError:
             raise StrategyConfigError(f"no strategy controls for {strategy_id!r}") from None
+
+    def research_controls_for(self, strategy_id: str) -> StrategyControls:
+        try:
+            return self.research_controls[strategy_id]
+        except KeyError:
+            raise StrategyConfigError(f"no research strategy controls for {strategy_id!r}") from None
 
 
 _CONTROL_KEYS = {
@@ -258,69 +268,87 @@ def _optional_decimal(value: object, name: str) -> Decimal | None:
     return parsed
 
 
-def _parse_controls(raw: dict, global_stage: str) -> dict[str, StrategyControls]:
-    """Build the per-strategy controls from the optional `strategy_controls` section.
-
-    A strategy may not be configured past the global stage, which stays the ceiling for every strategy."""
+def _controls_section(raw: dict) -> dict:
     # Only an absent or null section/entry means "use the defaults"; any other non-mapping value (including
     # falsy ones such as [] or false) is a malformed config and must not fall back to permissive defaults.
     section = raw.get("strategy_controls")
     if section is None:
-        section = {}
+        return {}
     if not isinstance(section, dict):
         raise StrategyConfigError("strategy_controls must be a mapping of strategy id to settings")
-    unknown = sorted(set(section) - set(KNOWN_STRATEGY_IDS) - set(BACKTEST_ONLY_STRATEGY_IDS))
+    return section
+
+
+def _parse_control_entry(section: dict, strategy_id: str, global_stage: str, default_mode: str) -> StrategyControls:
+    """One strategy's controls. A strategy may not be configured past the global stage, which stays the
+    ceiling for every strategy. `default_mode` applies when the entry or its `mode` key is absent."""
+    entry = section.get(strategy_id)
+    if entry is None:
+        entry = {}
+    if not isinstance(entry, dict):
+        raise StrategyConfigError(f"strategy_controls.{strategy_id} must be a mapping")
+    extra = sorted(set(entry) - _CONTROL_KEYS)
+    if extra:
+        raise StrategyConfigError(f"strategy_controls.{strategy_id} has unknown keys: {extra}")
+    stage = entry.get("activation_stage", global_stage)
+    if stage not in ACTIVATION_STAGES:
+        raise StrategyConfigError(f"strategy_controls.{strategy_id}.activation_stage {stage!r} is not a known stage")
+    if ACTIVATION_STAGES.index(stage) > ACTIVATION_STAGES.index(global_stage):
+        raise StrategyConfigError(
+            f"strategy_controls.{strategy_id}.activation_stage {stage} is past the global stage {global_stage}; "
+            "the global stage is the ceiling"
+        )
+    allowlist = entry.get("symbol_allowlist")
+    if allowlist is None:
+        allowlist = []
+    if not isinstance(allowlist, list) or not all(isinstance(item, str) for item in allowlist):
+        raise StrategyConfigError(f"strategy_controls.{strategy_id}.symbol_allowlist must be a list of symbols")
+    validity = entry.get("signal_validity_sessions", DEFAULT_SIGNAL_VALIDITY_SESSIONS)
+    if isinstance(validity, bool) or not isinstance(validity, int):
+        raise StrategyConfigError(f"strategy_controls.{strategy_id}.signal_validity_sessions must be an integer")
+    try:
+        return StrategyControls(
+            strategy_id=strategy_id, mode=str(entry.get("mode", default_mode)), activation_stage=stage,
+            symbol_allowlist=tuple(allowlist),
+            capital_budget_usd=_optional_decimal(
+                entry.get("capital_budget_usd"), f"strategy_controls.{strategy_id}.capital_budget_usd"),
+            risk_budget_fraction=_optional_decimal(
+                entry.get("risk_budget_fraction"), f"strategy_controls.{strategy_id}.risk_budget_fraction"),
+            signal_validity_sessions=validity,
+        )
+    except StrategyControlsError as exc:
+        raise StrategyConfigError(str(exc)) from exc
+
+
+def _parse_controls(raw: dict, global_stage: str) -> dict[str, StrategyControls]:
+    """Build the controls of the KNOWN_STRATEGY_IDS from the optional `strategy_controls` section.
+    Their default mode is `paper`."""
+    section = _controls_section(raw)
+    unknown = sorted(
+        set(section) - set(KNOWN_STRATEGY_IDS) - set(PAPER_CAPABLE_RESEARCH_IDS) - set(BACKTEST_ONLY_STRATEGY_IDS)
+    )
     if unknown:
         raise StrategyConfigError(f"strategy_controls names unknown strategies: {unknown}")
-    controls: dict[str, StrategyControls] = {}
-    for strategy_id in KNOWN_STRATEGY_IDS:
-        entry = section.get(strategy_id)
-        if entry is None:
-            entry = {}
-        if not isinstance(entry, dict):
-            raise StrategyConfigError(f"strategy_controls.{strategy_id} must be a mapping")
-        extra = sorted(set(entry) - _CONTROL_KEYS)
-        if extra:
-            raise StrategyConfigError(f"strategy_controls.{strategy_id} has unknown keys: {extra}")
-        stage = entry.get("activation_stage", global_stage)
-        if stage not in ACTIVATION_STAGES:
-            raise StrategyConfigError(f"strategy_controls.{strategy_id}.activation_stage {stage!r} is not a known stage")
-        if ACTIVATION_STAGES.index(stage) > ACTIVATION_STAGES.index(global_stage):
-            raise StrategyConfigError(
-                f"strategy_controls.{strategy_id}.activation_stage {stage} is past the global stage {global_stage}; "
-                "the global stage is the ceiling"
-            )
-        allowlist = entry.get("symbol_allowlist")
-        if allowlist is None:
-            allowlist = []
-        if not isinstance(allowlist, list) or not all(isinstance(item, str) for item in allowlist):
-            raise StrategyConfigError(f"strategy_controls.{strategy_id}.symbol_allowlist must be a list of symbols")
-        validity = entry.get("signal_validity_sessions", DEFAULT_SIGNAL_VALIDITY_SESSIONS)
-        if isinstance(validity, bool) or not isinstance(validity, int):
-            raise StrategyConfigError(f"strategy_controls.{strategy_id}.signal_validity_sessions must be an integer")
-        try:
-            controls[strategy_id] = StrategyControls(
-                strategy_id=strategy_id, mode=str(entry.get("mode", STRATEGY_MODE_PAPER)), activation_stage=stage,
-                symbol_allowlist=tuple(allowlist),
-                capital_budget_usd=_optional_decimal(
-                    entry.get("capital_budget_usd"), f"strategy_controls.{strategy_id}.capital_budget_usd"),
-                risk_budget_fraction=_optional_decimal(
-                    entry.get("risk_budget_fraction"), f"strategy_controls.{strategy_id}.risk_budget_fraction"),
-                signal_validity_sessions=validity,
-            )
-        except StrategyControlsError as exc:
-            raise StrategyConfigError(str(exc)) from exc
-    return controls
+    return {
+        strategy_id: _parse_control_entry(section, strategy_id, global_stage, STRATEGY_MODE_PAPER)
+        for strategy_id in KNOWN_STRATEGY_IDS
+    }
+
+
+def _parse_research_controls(raw: dict, global_stage: str) -> dict[str, StrategyControls]:
+    """Controls of the PAPER_CAPABLE_RESEARCH_IDS: the same settings and stage ceiling as any strategy
+    (`live` refused), but the default mode is `backtest`, so `shadow` and `paper` are always explicit."""
+    section = _controls_section(raw)
+    return {
+        strategy_id: _parse_control_entry(section, strategy_id, global_stage, STRATEGY_MODE_BACKTEST)
+        for strategy_id in PAPER_CAPABLE_RESEARCH_IDS
+    }
 
 
 def _parse_backtest_only_controls(raw: dict, global_stage: str) -> dict[str, StrategyControls]:
     """Controls for research-only strategies. The only setting is `mode`, which must be `backtest`
     (the default when absent): `paper`, `shadow` and `live` are refused until a separate paper plan exists."""
-    section = raw.get("strategy_controls")
-    if section is None:
-        section = {}
-    if not isinstance(section, dict):
-        raise StrategyConfigError("strategy_controls must be a mapping of strategy id to settings")
+    section = _controls_section(raw)
     controls: dict[str, StrategyControls] = {}
     for strategy_id in BACKTEST_ONLY_STRATEGY_IDS:
         entry = section.get(strategy_id)
@@ -497,11 +525,13 @@ def load_earnings_gap_intraday_config(path: str | Path | None = None) -> Earning
 
 
 def load_volatile_swing_config(path: str | Path | None = None) -> VolatileSwingConfig:
-    """Load and validate the `volatile_swing` section (research / backtest only).
+    """Load and validate the `volatile_swing` section.
 
-    Fails closed like `load_earnings_gap_intraday_config`: the section must be present, every key must
-    be known, and `strategy_controls.volatile_swing.mode` must be `backtest` (paper, shadow and live are
-    refused). The global `activation_stage` is not changed or consulted."""
+    Fails closed: the section must be present, every key must be known, and its `strategy_controls`
+    entry must be valid. The mode may be `backtest` (the default when absent), `shadow` or `paper`;
+    `live` is refused. A configured stage past the global `activation_stage` is refused (a missing or
+    unknown global stage counts as STAGE_2_HISTORICAL_BACKTEST). This returns only the scanner settings:
+    a path that acts on the mode or stage must read `load_strategy_config(...).research_controls`."""
     raw = _read_raw(path)
     if raw.get("volatile_swing") is None:
         raise StrategyConfigError("strategy config has no volatile_swing section")
@@ -510,6 +540,7 @@ def load_volatile_swing_config(path: str | Path | None = None) -> VolatileSwingC
     if stage not in ACTIVATION_STAGES:
         stage = "STAGE_2_HISTORICAL_BACKTEST"
     _parse_backtest_only_controls(raw, stage)
+    _parse_research_controls(raw, stage)
     return _parse_volatile_swing(raw["volatile_swing"], _sub_hash(raw, "volatile_swing"))
 
 
@@ -587,6 +618,7 @@ def load_strategy_config(path: str | Path | None = None) -> StrategyConfig:
         _parse_volatile_swing(vs_section, _sub_hash(raw, "volatile_swing")) if vs_section is not None else None
     )
     backtest_only_controls = _parse_backtest_only_controls(raw, selection["activation_stage"])
+    research_controls = _parse_research_controls(raw, selection["activation_stage"])
 
     return StrategyConfig(
         version=raw["version"],
@@ -646,6 +678,7 @@ def load_strategy_config(path: str | Path | None = None) -> StrategyConfig:
         raw=raw,
         controls=_parse_controls(raw, selection["activation_stage"]),
         backtest_only_controls=backtest_only_controls,
+        research_controls=research_controls,
         earnings_gap_intraday=earnings_gap_intraday,
         volatile_swing=volatile_swing,
     )

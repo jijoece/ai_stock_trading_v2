@@ -543,13 +543,15 @@ def test_runner_entry_is_repeatable(tmp_path, runner_report):
     assert vr.render_json(again) == vr.render_json(runner_report)
 
 
-def test_runner_entry_refuses_a_non_backtest_mode_before_touching_any_data(tmp_path):
+def test_runner_entry_is_a_backtest_whatever_the_configured_mode_says(tmp_path):
+    # Step 6 (amendment A1): the controls entry may be shadow or paper, and the report runner neither refuses
+    # nor acts on it. With the asset export missing it stops there, before any snapshot is touched.
     text = DEFAULT_STRATEGY_CONFIG_PATH.read_text().replace(
         "  volatile_swing:\n    mode: backtest", "  volatile_swing:\n    mode: paper", 1,
     )
     path = tmp_path / "strategies.yaml"
     path.write_text(text)
-    with pytest.raises(StrategyConfigError, match="research-only"):
+    with pytest.raises(BacktestError, match="cannot read asset export"):
         vr.run_volatile_swing_report(
             strategy_config_path=path, symbols=("AAA",), snapshot_path=tmp_path / "never.json",
             asset_meta_path=tmp_path / "missing-assets.csv", earnings_csv_path=tmp_path / "missing.csv", env={},

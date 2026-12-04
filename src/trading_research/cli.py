@@ -3244,6 +3244,81 @@ def strategy_candidates_cli(
         return {"error": _sanitized_cli_error(exc)}
 
 
+def volatile_swing_candidates_cli(
+    db_path: Path, *, as_of, data_source: str, snapshot: Path | None, assets_csv: Path, earnings_csv: Path,
+    feed: str, strategy_config: Path | None, screening_config: Path | None,
+) -> dict:
+    """`volatile-swing-candidates` CLI command (docs/volatile-swing-plan.md Step 6A.2).
+
+    The volatile_swing counterpart of `strategy-candidates`: stage 3 or later with the strategy's mode at
+    shadow or paper. Read-only: evaluates one closed session, appends every evaluation to `strategy_signals`
+    in the volatile_swing paper database and prints the ranked signals. No broker, runtime, model call,
+    scheduler or order is involved. Credentials are read only when `--data-source alpaca` must fetch a
+    snapshot that does not exist yet.
+    """
+    from .analysis.screener import ScreeningConfigError
+    from .backtesting.models import BacktestError
+    from .forward_testing.volatile_swing_candidates import run_volatile_swing_candidates
+    from .storage.strategy_signals_repositories import StrategySignalConflictError
+    from .strategies.config import StrategyConfigError
+    from .strategies.earnings_surprise import EarningsSurpriseError
+
+    try:
+        with session(db_path) as conn:
+            return run_volatile_swing_candidates(
+                as_of=as_of, snapshot_path=snapshot, assets_csv=assets_csv, earnings_csv=earnings_csv, conn=conn,
+                data_source=data_source, strategy_config_path=strategy_config,
+                screening_config_path=screening_config, feed=feed,
+            )
+    except BacktestError as exc:  # curated messages; they never carry credentials or raw provider text
+        return {"error": {"code": "CANDIDATES_ERROR", "message": _bounded_message(exc)}}
+    except StrategySignalConflictError as exc:
+        return {"error": {"code": "CANDIDATES_CONFLICT", "message": _bounded_message(exc)}}
+    except EarningsSurpriseError as exc:
+        return {"error": {"code": "EARNINGS_CSV_ERROR", "message": _bounded_message(exc)}}
+    except (StrategyConfigError, ScreeningConfigError):
+        return {"error": {"code": "CANDIDATES_CONFIG_ERROR", "message": "strategy or screening configuration is missing or invalid"}}
+    except Exception as exc:
+        return {"error": _sanitized_cli_error(exc)}
+
+
+def volatile_swing_paper_cycle_cli(
+    db_path: Path, *, as_of, data_source: str, snapshot: Path | None, feed: str, strategy_config: Path | None,
+    paper_books_config: Path | None,
+) -> dict:
+    """`volatile-swing-paper-cycle` CLI command (docs/volatile-swing-plan.md Step 6A.3).
+
+    Stage 5 and later only. One closed session on the volatile_swing LOCAL SIMULATED book, with its own
+    paper-books config and database: the lifecycle runs first, then that session's volatile_swing signals
+    become pending intents. No broker, runtime, scheduler or model call. Credentials are read only when
+    `--data-source alpaca` must fetch a snapshot that does not exist yet.
+    """
+    from .backtesting.models import BacktestError
+    from .forward_testing.volatile_swing_paper_cycle import (
+        DEFAULT_PAPER_BOOKS_CONFIG_PATH,
+        run_volatile_swing_paper_cycle,
+    )
+    from .paper_books.config import PaperBooksConfigError, load_paper_books_config
+    from .paper_books.lifecycle import LifecycleError
+    from .paper_books.strategy_bridge import StrategyBridgeError
+    from .strategies.config import StrategyConfigError
+
+    try:
+        cfg = load_paper_books_config(paper_books_config or DEFAULT_PAPER_BOOKS_CONFIG_PATH)
+        with session(db_path) as conn:
+            return run_volatile_swing_paper_cycle(
+                as_of=as_of, data_source=data_source, snapshot_path=snapshot, conn=conn, cfg=cfg,
+                strategy_config_path=strategy_config, feed=feed,
+            )
+    except (BacktestError, StrategyBridgeError, LifecycleError, PaperBooksConfigError) as exc:
+        # curated messages; they never carry credentials or raw provider text
+        return {"error": {"code": "PAPER_CYCLE_ERROR", "message": _bounded_message(exc)}}
+    except StrategyConfigError:
+        return {"error": {"code": "PAPER_CYCLE_CONFIG_ERROR", "message": "strategy configuration is missing or invalid"}}
+    except Exception as exc:
+        return {"error": _sanitized_cli_error(exc)}
+
+
 def strategy_shadow_update_cli(
     db_path: Path, *, as_of, data_source: str, snapshot: Path | None, strategy: str | None, slippage_bps,
     fee_per_order, price_adjustment: str, strategy_config: Path | None,
@@ -3899,6 +3974,34 @@ def main(argv: list[str] | None = None) -> int:
     p_candidates.add_argument("--screening-config", type=Path, default=None, help="Alternative screening thresholds (default config/screening.yaml)")
     p_candidates.add_argument("--db", type=Path, default=None, help="SQLite database (default: the configured research database)")
 
+    p_vs_candidates = sub.add_parser(
+        "volatile-swing-candidates",
+        help="Evaluate one closed session for volatile_swing, record every evaluation and print the ranked signals "
+             "(read-only; needs activation stage 3 and the strategy mode shadow or paper)",
+    )
+    p_vs_candidates.add_argument("--as-of", required=True, type=date.fromisoformat, help="A closed trading session")
+    p_vs_candidates.add_argument("--assets-csv", required=True, type=Path, help="The operator's Alpaca asset export (data/alpaca-assets.csv)")
+    p_vs_candidates.add_argument("--earnings-csv", required=True, type=Path, help="Earnings report dates (data/volatile-swing-earnings.csv)")
+    p_vs_candidates.add_argument("--data-source", required=True, choices=("fixture", "alpaca"))
+    p_vs_candidates.add_argument("--snapshot", type=Path, default=None, help="One snapshot file per session: read if present, else fetched once and written (required for alpaca)")
+    p_vs_candidates.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca bar feed for a fetch (default sip)")
+    p_vs_candidates.add_argument("--strategy-config", type=Path, default=None, help="Alternative strategies.yaml (default config/strategies.yaml)")
+    p_vs_candidates.add_argument("--screening-config", type=Path, default=None, help="Alternative screening thresholds (default config/screening.yaml)")
+    p_vs_candidates.add_argument("--db", type=Path, default=None, help="SQLite database (default: data/volatile-swing-paper.sqlite3, the volatile_swing paper database)")
+
+    p_vs_cycle = sub.add_parser(
+        "volatile-swing-paper-cycle",
+        help="Run one closed session on the volatile_swing local simulated paper book: lifecycle, then pending "
+             "entries (no broker; needs activation stage 5)",
+    )
+    p_vs_cycle.add_argument("--as-of", required=True, type=date.fromisoformat, help="A closed trading session")
+    p_vs_cycle.add_argument("--data-source", required=True, choices=("fixture", "alpaca"))
+    p_vs_cycle.add_argument("--snapshot", type=Path, default=None, help="Snapshot file: read if present, else fetched once and written (required for alpaca)")
+    p_vs_cycle.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca bar feed for a fetch (default sip)")
+    p_vs_cycle.add_argument("--strategy-config", type=Path, default=None, help="Alternative strategies.yaml (default config/strategies.yaml)")
+    p_vs_cycle.add_argument("--paper-books-config", type=Path, default=None, help="Alternative paper-books config (default config/paper_books.volatile_swing.yaml)")
+    p_vs_cycle.add_argument("--db", type=Path, default=None, help="SQLite database (default: data/volatile-swing-paper.sqlite3, the volatile_swing paper database)")
+
     p_shadow_update = sub.add_parser(
         "strategy-shadow-update",
         help="Append hypothetical outcomes for stored ELIGIBLE signals up to a closed session (no orders; needs activation stage 4)",
@@ -4000,6 +4103,31 @@ def main(argv: list[str] | None = None) -> int:
             as_of=args.as_of, data_source=args.data_source, snapshot=args.snapshot, benchmark=args.benchmark,
             price_adjustment=args.price_adjustment, strategy_config=args.strategy_config,
             screening_config=args.screening_config,
+        )
+        print(json.dumps(outcome, indent=2, sort_keys=True, default=str))
+        return 0 if "error" not in outcome else 2
+
+    if args.command == "volatile-swing-candidates":
+        from .forward_testing.volatile_swing_candidates import DEFAULT_DB_PATH as VOLATILE_SWING_DB
+
+        load_config()  # also loads .env, which supplies market-data credentials for a snapshot fetch
+        outcome = volatile_swing_candidates_cli(
+            args.db if args.db is not None else VOLATILE_SWING_DB,
+            as_of=args.as_of, data_source=args.data_source, snapshot=args.snapshot, assets_csv=args.assets_csv,
+            earnings_csv=args.earnings_csv, feed=args.feed, strategy_config=args.strategy_config,
+            screening_config=args.screening_config,
+        )
+        print(json.dumps(outcome, indent=2, sort_keys=True, default=str))
+        return 0 if "error" not in outcome else 2
+
+    if args.command == "volatile-swing-paper-cycle":
+        from .forward_testing.volatile_swing_candidates import DEFAULT_DB_PATH as VOLATILE_SWING_DB
+
+        load_config()  # also loads .env, which supplies market-data credentials for a snapshot fetch
+        outcome = volatile_swing_paper_cycle_cli(
+            args.db if args.db is not None else VOLATILE_SWING_DB,
+            as_of=args.as_of, data_source=args.data_source, snapshot=args.snapshot, feed=args.feed,
+            strategy_config=args.strategy_config, paper_books_config=args.paper_books_config,
         )
         print(json.dumps(outcome, indent=2, sort_keys=True, default=str))
         return 0 if "error" not in outcome else 2

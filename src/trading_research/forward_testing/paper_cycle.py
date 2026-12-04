@@ -13,10 +13,16 @@ One closed session, in this order:
 
 Local simulated only. No broker, scheduler or model is involved, and the
 BASELINE book is the only book a strategy can reach.
+
+A paper-capable research strategy has a dedicated book (its own paper-books
+config and database) and runs this cycle with a `DedicatedBook`. The generic
+cycle never reads its signals and refuses its book; the dedicated cycle reads
+only its signals and refuses a book holding anything else.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -25,10 +31,14 @@ from ..backtesting.strategy_backtest_runner import DATA_SOURCES, acquire_snapsho
 from ..evaluation.market_calendar import regular_session_close
 from ..paper_books import lifecycle, reconciliation, strategy_bridge
 from ..paper_books.config import PaperBooksConfiguration
+from ..paper_books.strategy_exits import StrategyExitCosts
 from ..research import experiment_policy as ep
 from ..shadow import pause as pause_mod
+from ..paper_books.models import ORDER_SIDE_BUY
 from ..storage import paper_books_repositories as pb_repo
+from ..storage.strategy_bridge_repositories import get_strategy_link
 from ..strategies.config import ACTIVATION_STAGES, load_strategy_config
+from ..strategies.controls import PAPER_CAPABLE_RESEARCH_IDS
 from .price_provider import SnapshotPriceProvider
 
 MINIMUM_ACTIVATION_STAGE = "STAGE_5_LOCAL_PAPER_BOOK"
@@ -42,16 +52,62 @@ CAVEATS = (
 )
 
 
+@dataclass(frozen=True)
+class DedicatedBook:
+    """One research strategy that owns the whole paper book the cycle runs on.
+
+    Only its signals recorded under `configuration_hash` are read, `rank` puts them in the strategy's own
+    order, a symbol gets one entry at a time, an operator resume re-arms the drawdown breaker, and
+    `exit_costs` prices the lifecycle's backtest-matched exits."""
+
+    strategy_id: str
+    configuration_hash: str
+    rank: Callable[[list], list]
+    exit_costs: StrategyExitCosts
+
+
 def _unprocessed_rows(conn, *, session: date, strategy_id: str | None) -> list:
     params: list = [session.isoformat()]
-    clause = ""
     if strategy_id is not None:
         clause, params = " AND strategy_id = ?", [*params, strategy_id]
+    else:
+        clause = f" AND strategy_id NOT IN ({', '.join('?' for _ in PAPER_CAPABLE_RESEARCH_IDS)})"
+        params = [*params, *PAPER_CAPABLE_RESEARCH_IDS]
     return conn.execute(
         "SELECT * FROM strategy_signals WHERE status = 'ELIGIBLE' AND session_date = ?"
         f"{clause} ORDER BY strategy_id, symbol, strategy_evaluation_id",
         params,
     ).fetchall()
+
+
+def _require_book_ownership(conn, *, cfg: PaperBooksConfiguration, book_id: str, dedicated: DedicatedBook | None) -> None:
+    """Fail closed before the lifecycle runs: it manages every position in the book under `cfg`, so a
+    dedicated book and the shared one must never be processed by each other's cycle."""
+    if dedicated is None:
+        marks = ", ".join("?" for _ in PAPER_CAPABLE_RESEARCH_IDS)
+        found = conn.execute(
+            f"SELECT strategy_id FROM paper_book_strategy_links WHERE book_id = ? AND strategy_id IN ({marks}) LIMIT 1",
+            (book_id, *PAPER_CAPABLE_RESEARCH_IDS),
+        ).fetchone()
+        if found is not None:
+            raise BacktestError(
+                f"book {book_id!r} in this database holds {found['strategy_id']} entries; that strategy has its "
+                "own paper book and cycle, and this cycle will not process it"
+            )
+        return
+    refusal = f"this database's {book_id!r} book is not the dedicated {dedicated.strategy_id} book"
+    book = pb_repo.load_book(conn, book_id)
+    if book is None:
+        return
+    configured = cfg.book(book_id).starting_cash_usd
+    if book.starting_cash_usd != configured:
+        raise BacktestError(f"{refusal}: it was opened with {book.starting_cash_usd}, not the configured {configured}")
+    for order in pb_repo.list_order_intents(conn, book_id):
+        if order["side"] != ORDER_SIDE_BUY:
+            continue
+        link = get_strategy_link(conn, book_id, order["paper_order_intent_id"])
+        if link is None or link.strategy_id != dedicated.strategy_id:
+            raise BacktestError(f"{refusal}: it holds an entry for {order['symbol']} from another source")
 
 
 def _book_symbols(conn, book_id: str) -> set[str]:
@@ -98,10 +154,12 @@ def run_strategy_paper_cycle(
     *, as_of: date, data_source: str, snapshot_path: Path | str | None, conn, cfg: PaperBooksConfiguration,
     strategy_id: str | None = None, experiment_policy: str = ep.BASELINE_ONLY, adjustment: str = "split",
     strategy_config_path: Path | str | None = None, env: Mapping[str, str] | None = None,
-    now: datetime | None = None,
+    now: datetime | None = None, dedicated: DedicatedBook | None = None, feed: str = "iex",
 ) -> dict:
     if data_source not in DATA_SOURCES:
         raise BacktestError(f"unknown data source {data_source!r}; expected one of {DATA_SOURCES}")
+    if dedicated is None and strategy_id in PAPER_CAPABLE_RESEARCH_IDS:
+        raise BacktestError(f"strategy {strategy_id!r} has its own paper book and cycle; use that command")
     strategy_config = load_strategy_config(strategy_config_path)
     if ACTIVATION_STAGES.index(strategy_config.activation_stage) < ACTIVATION_STAGES.index(MINIMUM_ACTIVATION_STAGE):
         raise BacktestError(
@@ -123,28 +181,42 @@ def run_strategy_paper_cycle(
     # every enabled book and can enqueue external submissions, so it must not start on a config the entry
     # step would reject.
     book_id = strategy_bridge.validate_strategy_cycle_config(cfg, experiment_policy)
+    _require_book_ownership(conn, cfg=cfg, book_id=book_id, dedicated=dedicated)
     _require_chronological(conn, book_id=book_id, close=close, as_of=as_of)
-    rows = _unprocessed_rows(conn, session=as_of, strategy_id=strategy_id)
+    controls = strategy_config.controls
+    other_configurations = 0
+    if dedicated is None:
+        rows = _unprocessed_rows(conn, session=as_of, strategy_id=strategy_id)
+    else:
+        controls = {dedicated.strategy_id: strategy_config.research_controls_for(dedicated.strategy_id)}
+        recorded = _unprocessed_rows(conn, session=as_of, strategy_id=dedicated.strategy_id)
+        rows = [row for row in recorded if row["configuration_hash"] == dedicated.configuration_hash]
+        other_configurations = len(recorded) - len(rows)
+    rebases = dedicated is not None
     symbols = tuple(sorted({row["symbol"] for row in rows} | _book_symbols(conn, book_id)))
     snapshot = None
     price_provider = None
     if symbols:
         snapshot = acquire_snapshot(
             data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, start=as_of, end=as_of,
-            adjustment=adjustment, env=env, now=clock_now,
+            adjustment=adjustment, env=env, now=clock_now, feed=feed,
         )
         price_provider = SnapshotPriceProvider(snapshot)
 
     clock = lambda: close  # noqa: E731  every timestamp is the session close, never wall-clock time
     lifecycle_result = lifecycle.run_paper_book_lifecycle(
         conn, as_of=close, paper_books_config=cfg, price_provider=price_provider, clock=clock,
+        resume_rebases_drawdown_peak=rebases,
+        strategy_exit_costs=None if dedicated is None else dedicated.exit_costs,
     )
     # Lifecycle-before-entry is a safety boundary: new exposure is only created on top of a lifecycle
     # that processed, persisted and reconciled the BASELINE book without any failure.
     blocked_reasons = _entry_block_reasons(lifecycle_result, book_id)
+    # Ranked only now, after the lifecycle: a signal row that cannot be read must not stop the exits.
     outcomes = [] if blocked_reasons else strategy_bridge.create_strategy_entry_intents(
-        conn, strategy_rows=rows, as_of=close, cfg=cfg, price_provider=price_provider, clock=clock,
-        experiment_policy=experiment_policy, controls=strategy_config.controls,
+        conn, strategy_rows=rows if dedicated is None else dedicated.rank(rows), as_of=close, cfg=cfg, price_provider=price_provider, clock=clock,
+        experiment_policy=experiment_policy, controls=controls, preserve_row_order=dedicated is not None,
+        one_entry_per_symbol=dedicated is not None, resume_rebases_drawdown_peak=rebases,
     )
     counts: dict[str, int] = {}
     for item in outcomes:
@@ -178,6 +250,8 @@ def run_strategy_paper_cycle(
         },
         "caveats": list(CAVEATS),
     }
+    if dedicated is not None:
+        report["entries"]["signals_from_other_configurations"] = other_configurations
     if blocked_reasons:
         # A top-level error makes the CLI exit non-zero while the report still shows what the lifecycle did.
         report["error"] = "no entry intents were created: " + "; ".join(blocked_reasons)

@@ -19,7 +19,7 @@ from .configuration import BacktestConfiguration
 from .data_provider import HistoricalDataProvider
 from .models import (
     BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
-    EntrySignal, HistoricalBar, SignalExitRule,
+    EntrySignal, HistoricalBar, SignalExitRule, signal_exit_holds,
 )
 from .reports import build_report
 
@@ -258,19 +258,9 @@ def run_backtest(
         symbol: {bar.session_date: index for index, bar in enumerate(bars)} for symbol, bars in bars_by_symbol.items()
     }
 
-    def signal_exit_holds(rule: SignalExitRule, symbol: str, session: date) -> bool:
+    def rule_holds_on(rule: SignalExitRule, symbol: str, session: date) -> bool:
         index = bar_positions[symbol].get(session)
-        if index is None:
-            return False
-        close = bars_by_symbol[symbol][index].close
-        if rule.kind == "close_at_or_above_level":
-            assert rule.level is not None
-            return close >= rule.level
-        assert rule.sma_days is not None
-        if index + 1 < rule.sma_days:
-            return False
-        window = bars_by_symbol[symbol][index + 1 - rule.sma_days:index + 1]
-        return close > sum((item.close for item in window), Decimal("0")) / Decimal(rule.sma_days)
+        return index is not None and signal_exit_holds(rule, bars_by_symbol[symbol], index)
 
     def mark_equity(date_value, price_kind: str = "close") -> tuple[Decimal, Decimal]:
         market_value = Decimal("0")
@@ -319,7 +309,7 @@ def run_backtest(
                 continue
 
             # The position survives this bar: judge its close-based exit now; it executes at the next open.
-            if position.signal_exit is not None and signal_exit_holds(position.signal_exit, symbol, current_date):
+            if position.signal_exit is not None and rule_holds_on(position.signal_exit, symbol, current_date):
                 position.signal_exit_pending = True
 
             risk_per_share = position.entry_price - (
@@ -483,7 +473,7 @@ def run_backtest(
                 signal_exit=signal.signal_exit,
             )
             # The entry session's close is the first close the new position is held through.
-            if signal.signal_exit is not None and signal_exit_holds(signal.signal_exit, signal.symbol, current_date):
+            if signal.signal_exit is not None and rule_holds_on(signal.signal_exit, signal.symbol, current_date):
                 positions[signal.symbol].signal_exit_pending = True
 
         equity, unrealized = mark_equity(current_date)

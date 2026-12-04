@@ -332,9 +332,11 @@ class HealthPayload:
     paper_endpoint_verified: bool
     network_submission_enabled: bool
     real_money_disabled: bool = True
+    # paper-runtime.v3 only; `None` keeps the v2 health shape byte-identical.
+    supported_protocol_versions: tuple | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "available": self.available, "protocol_version": self.protocol_version,
             "runtime_version": self.runtime_version, "lumibot_version": self.lumibot_version,
             "broker_provider": self.broker_provider, "broker_mode": self.broker_mode,
@@ -343,6 +345,9 @@ class HealthPayload:
             "network_submission_enabled": self.network_submission_enabled,
             "real_money_disabled": self.real_money_disabled,
         }
+        if self.supported_protocol_versions is not None:
+            result["supported_protocol_versions"] = list(self.supported_protocol_versions)
+        return result
 
 
 @dataclass(frozen=True)
@@ -356,9 +361,12 @@ class CapabilitiesPayload:
     options: bool = False
     margin: bool = False
     real_money: bool = False
+    # paper-runtime.v3 only; `None` keeps the v2 capabilities shape
+    # byte-identical (the v2 client requires supported_order_types == LIMIT).
+    attached_orders: dict | None = None
 
     def to_dict(self) -> dict:
-        return {
+        result = {
             "supported_operations": list(self.supported_operations),
             "supported_asset_types": list(self.supported_asset_types),
             "supported_sides": list(self.supported_sides),
@@ -369,3 +377,6 @@ class CapabilitiesPayload:
             "margin": self.margin,
             "real_money": self.real_money,
         }
+        if self.attached_orders is not None:
+            result["attached_orders"] = self.attached_orders
+        return result

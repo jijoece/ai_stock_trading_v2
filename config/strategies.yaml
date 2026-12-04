@@ -46,9 +46,11 @@ strategy_controls:
   # (paper, shadow, live) until a separate paper plan exists; it never reaches the paper bridge.
   earnings_gap_intraday:
     mode: backtest
-  # Research-only (docs/volatile-swing-plan.md). Same rule: the loader refuses any mode but `backtest`
-  # (paper, shadow, live) until Step 6 of that plan is separately approved; it never reaches the paper
-  # bridge or the selector.
+  # Paper-capable research strategy (docs/volatile-swing-plan.md Step 6, amendment A1; unvalidated).
+  # Takes the settings above (backtest | shadow | paper, stage ceiling, `live` refused), but its default
+  # mode is `backtest`, including when this entry is left out. It is kept apart from the other
+  # strategies' controls, so the existing paper cycle and the selector never act on it. Changing the mode
+  # or the global stage is an operator change; the committed value stays `backtest`.
   volatile_swing:
     mode: backtest
 
@@ -158,16 +160,18 @@ earnings_gap_intraday:
   trend_benchmark: SPY
   trend_sma_sessions: 50
 
-# Volatile-stock swing mean-reversion research strategy (docs/volatile-swing-plan.md, Step 2). BACKTEST
-# ONLY: no paper path, not in the shortlist or candidate/shadow loops, and the global activation_stage
-# above does not change. The first five keys are the tuning grid (plan 4.4) and the committed values
-# are placeholders for the grid, not a chosen winner: the operator's frozen file (Step 5) decides.
+# Volatile-stock swing mean-reversion research strategy (docs/volatile-swing-plan.md, Step 2). Not in the
+# shortlist or the generic candidate/shadow loops; its mode is set under strategy_controls above and the
+# global activation_stage does not change. The first five keys are the tuning grid (plan 4.4). Their
+# committed values are the paper parameters of plan amendment A1: setup A = A_rsi15_sma5 (the in-sample
+# best of section 5.1, which still lost money) and setup B = B_frac0.20_midpoint (the default). Both are
+# UNVALIDATED: nothing was frozen and the out-of-sample gate has not been run.
 # *_fraction are fractions; slippage_bps is basis points per side; stop-triggered exits pay
 # stop_slippage_multiplier x slippage_bps. `enabled_setups` (A, B) lets one grid configuration run a
 # single setup. Changing any value changes the run identity.
 volatile_swing:
   enabled: true
-  setup_a_rsi2_entry: 10
+  setup_a_rsi2_entry: 15  # A_rsi15_sma5: plan section 5.1, amendment A1 (unvalidated)
   setup_a_exit_sma_days: 5
   setup_b_range_entry_fraction: 0.20
   setup_b_range_exit: midpoint

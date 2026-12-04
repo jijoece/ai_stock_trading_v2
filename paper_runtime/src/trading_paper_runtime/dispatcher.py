@@ -12,12 +12,23 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from . import PROTOCOL_VERSION, RUNTIME_VERSION
-from .broker_gateway import BrokerGateway
+from . import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, RUNTIME_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+from .attached_orders import (
+    ATTACHED_ORDERS_CAPABILITY,
+    AttachedOrderPayload,
+    parse_exit_request,
+    parse_oto_request,
+    parse_stop_replace_request,
+    parse_tree_lookup,
+    require_book_id,
+    require_exact_fields,
+    require_str,
+)
+from .broker_gateway import AttachedOrderGateway, BrokerGateway
 from .configuration import RuntimeConfiguration
 from .errors import ErrorCode, RuntimeOperationError
 from .models import CapabilitiesPayload, HealthPayload, OrderIntentPayload, _parse_exact_int
-from .protocol import RequestEnvelope
+from .protocol import RequestEnvelope, operations_for_version
 
 try:
     import lumibot as _lumibot
@@ -33,9 +44,18 @@ class Dispatcher:
         self._config = config
 
     def handle(self, request: RequestEnvelope) -> dict:
+        # Re-checked here (not only in `parse_request_line`) so an envelope
+        # built in-process cannot reach a v3 operation under a v2 version.
+        if request.operation not in operations_for_version(request.protocol_version):
+            raise RuntimeOperationError(
+                ErrorCode.UNKNOWN_OPERATION,
+                f"unknown operation {request.operation!r} for {request.protocol_version}",
+            )
         handler = getattr(self, f"_op_{request.operation}", None)
         if handler is None:  # unreachable if protocol.py's allowlist stays in sync, but fail closed anyway
             raise RuntimeOperationError(ErrorCode.UNKNOWN_OPERATION, f"no handler for {request.operation!r}")
+        if request.operation in ("health", "capabilities"):
+            return handler(request.payload, protocol_version=request.protocol_version)
         return handler(request.payload)
 
     def _require_paper_verified(self) -> None:
@@ -47,15 +67,18 @@ class Dispatcher:
 
     # -- operations -----------------------------------------------------
 
-    def _op_health(self, _payload: dict) -> dict:
+    def _op_health(self, _payload: dict, *, protocol_version: str = LEGACY_PROTOCOL_VERSION) -> dict:
         paper_verified = False
         try:
             paper_verified = self._gateway.is_paper_mode_verified()
         except Exception:
             paper_verified = False
+        is_v3 = protocol_version == PROTOCOL_VERSION
         return HealthPayload(
             available=True,
-            protocol_version=PROTOCOL_VERSION,
+            # The negotiated version: a v2 client's health check still sees
+            # exactly "paper-runtime.v2".
+            protocol_version=protocol_version,
             runtime_version=RUNTIME_VERSION,
             lumibot_version=_LUMIBOT_VERSION,
             broker_provider=self._config.broker_provider,
@@ -65,12 +88,22 @@ class Dispatcher:
             paper_endpoint_verified=paper_verified,
             network_submission_enabled=paper_verified,
             real_money_disabled=True,
+            supported_protocol_versions=SUPPORTED_PROTOCOL_VERSIONS if is_v3 else None,
         ).to_dict()
 
-    def _op_capabilities(self, _payload: dict) -> dict:
-        from .protocol import SUPPORTED_OPERATIONS
+    def _op_capabilities(self, _payload: dict, *, protocol_version: str = LEGACY_PROTOCOL_VERSION) -> dict:
+        operations = operations_for_version(protocol_version)
+        if protocol_version != PROTOCOL_VERSION:
+            return CapabilitiesPayload(supported_operations=operations).to_dict()
+        attached = isinstance(self._gateway, AttachedOrderGateway)
+        if not attached:
+            from .protocol import ATTACHED_ORDER_OPERATIONS
 
-        return CapabilitiesPayload(supported_operations=SUPPORTED_OPERATIONS).to_dict()
+            operations = tuple(op for op in operations if op not in ATTACHED_ORDER_OPERATIONS)
+        return CapabilitiesPayload(
+            supported_operations=operations,
+            attached_orders=dict(ATTACHED_ORDERS_CAPABILITY) if attached else None,
+        ).to_dict()
 
     def _op_submit_order(self, payload: dict) -> dict:
         self._require_paper_verified()
@@ -219,6 +252,97 @@ class Dispatcher:
         if not isinstance(limit, int) or isinstance(limit, bool) or not (0 < limit <= 200):
             raise RuntimeOperationError(ErrorCode.MALFORMED_PAYLOAD, "limit must be a positive int <= 200")
         return {"orders": [_external_order_dict(o) for o in self._gateway.list_recent_orders(limit)]}
+
+    # -- paper-runtime.v3 attached-order operations (Step 6B) -------------
+    #
+    # Alpaca PAPER only, through the same paper-verified gateway as every
+    # other operation. Nothing here decides *whether* to trade: the main
+    # process's order manager owns gating (disabled by default until the
+    # operator records the overnight GTC check). This layer re-validates
+    # every field independently and fails closed.
+
+    def _attached_gateway(self) -> AttachedOrderGateway:
+        self._require_paper_verified()
+        gateway = self._gateway
+        if not isinstance(gateway, AttachedOrderGateway):
+            raise RuntimeOperationError(
+                ErrorCode.UNKNOWN_OPERATION, "this runtime's gateway does not support attached orders",
+            )
+        return gateway
+
+    def _require_fingerprint(self, payload: dict) -> str:
+        fingerprint = self._gateway.account_fingerprint()
+        if require_str(payload, "account_fingerprint") != fingerprint:
+            raise RuntimeOperationError(ErrorCode.VALIDATION_FAILED, "account fingerprint mismatch")
+        return fingerprint
+
+    @staticmethod
+    def _attached_response(book_id: str, fingerprint: str, **orders: AttachedOrderPayload | None) -> dict:
+        result: dict = {
+            "provider": "alpaca_paper", "environment": "paper", "book_id": book_id,
+            "account_fingerprint": fingerprint,
+        }
+        for key, order in orders.items():
+            result[key] = order.to_dict() if order is not None else None
+        return result
+
+    def _op_SUBMIT_OTO_ORDER(self, payload: dict) -> dict:
+        gateway = self._attached_gateway()
+        request = parse_oto_request(payload, now=datetime.now(timezone.utc))
+        fingerprint = self._require_fingerprint(payload)
+        order = gateway.submit_oto_order(request)
+        # Broker truth must show the protective leg. An entry read back
+        # without exactly one stop SELL leg for the full quantity is not an
+        # acknowledged OTO: report it as unknown so the caller reconciles
+        # through GET_ORDER_WITH_LEGS rather than assuming a stop exists.
+        legs = [leg for leg in order.legs if leg.broker_state != "replaced"]
+        if (order.order_class != "OTO" or len(legs) != 1 or legs[0].stop_price is None
+                or order.client_order_id != request.client_order_id):
+            raise RuntimeOperationError(
+                ErrorCode.SUBMISSION_UNKNOWN,
+                "OTO read-back does not show exactly one stop SELL leg; reconcile with GET_ORDER_WITH_LEGS "
+                "before any further action — do not resubmit",
+                retryable=False,
+            )
+        return self._attached_response(request.book_id, fingerprint, order=order)
+
+    def _op_GET_ORDER_WITH_LEGS(self, payload: dict) -> dict:
+        gateway = self._attached_gateway()
+        book_id, client_order_id, broker_order_id = parse_tree_lookup(payload)
+        order = gateway.get_order_tree(client_order_id=client_order_id, broker_order_id=broker_order_id)
+        result = self._attached_response(book_id, self._gateway.account_fingerprint(), order=order)
+        result["found"] = order is not None
+        return result
+
+    def _op_CANCEL_ATTACHED_ORDER(self, payload: dict) -> dict:
+        gateway = self._attached_gateway()
+        require_exact_fields(payload, {"book_id", "account_fingerprint", "broker_order_id"})
+        book_id = require_book_id(payload)
+        fingerprint = self._require_fingerprint(payload)
+        order = gateway.cancel_attached_order(require_str(payload, "broker_order_id"))
+        return self._attached_response(book_id, fingerprint, order=order)
+
+    def _op_REPLACE_STOP_ORDER(self, payload: dict) -> dict:
+        gateway = self._attached_gateway()
+        request = parse_stop_replace_request(payload)
+        fingerprint = self._require_fingerprint(payload)
+        result = gateway.replace_stop_order(request)
+        return self._attached_response(
+            request.book_id, fingerprint, replaced=result.replaced, order=result.replacement,
+        )
+
+    def _op_SUBMIT_EXIT_ORDER(self, payload: dict) -> dict:
+        gateway = self._attached_gateway()
+        request = parse_exit_request(payload, now=datetime.now(timezone.utc))
+        fingerprint = self._require_fingerprint(payload)
+        # An idempotent replay of an already-accepted exit must not be
+        # re-checked against a position that exit may since have sold.
+        if gateway.get_order_tree(client_order_id=request.client_order_id) is None:
+            self._validate_confirmed_long(
+                request.symbol, request.quantity, exclude_client_order_id=request.client_order_id,
+            )
+        order = gateway.submit_exit_order(request)
+        return self._attached_response(request.book_id, fingerprint, order=order)
 
     # Milestone 11.2 Part 14: broker order states considered "active" (still
     # committing shares) for open-SELL exposure accounting. Excludes every

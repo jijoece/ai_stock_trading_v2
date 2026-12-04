@@ -17,6 +17,8 @@ from ..storage.transactions import transaction
 from .models import VALUATION_COMPLETE
 
 DAILY_RISK_POLICY_VERSION = "paper-book-daily-risk-v1"
+# The same formulas, with the drawdown peak restarted by an operator resume that cleared a breach.
+RESUME_REBASED_PEAK_POLICY_VERSION = "paper-book-daily-risk-v1-resume-rebased-peak"
 RECONCILIATION_MATCHED = "MATCHED"
 SAFETY_PAUSE_DAILY_LOSS = "DAILY_LOSS_LIMIT"
 SAFETY_PAUSE_DRAWDOWN = "DRAWDOWN_LIMIT"
@@ -100,16 +102,45 @@ def _snapshot_equity(snapshot: dict) -> Decimal:
     return result
 
 
-def _state_id(book_id: str, market_date: date, as_of: datetime, config_hash: str) -> str:
-    raw = f"{book_id}:{market_date.isoformat()}:{as_of.isoformat()}:{config_hash}:{DAILY_RISK_POLICY_VERSION}"
+def _peak_start_after_resumes(
+    equities: list[tuple[datetime, Decimal]], resumed_at: list[datetime], breach_fraction: Decimal,
+) -> datetime | None:
+    """Where the drawdown peak is measured from, or None for the whole history.
+
+    A resume restarts the peak only if, at the time of the resume, the book's latest complete valuation was
+    `breach_fraction` or more below the peak then in force: the operator reviewed a drawdown breach and
+    re-enabled entries, so the equity standing at that moment is the new reference. A resume of any other
+    pause leaves the peak alone. Derived only from append-only snapshots and safety events."""
+    start: datetime | None = None
+    for at in sorted(resumed_at):
+        known = sorted(
+            ((when, equity) for when, equity in equities if when <= at and (start is None or when >= start)),
+            key=lambda item: item[0],
+        )
+        if not known:
+            continue
+        latest_at, latest = known[-1]
+        peak = max(equity for _, equity in known)
+        if (latest - peak) / peak <= -breach_fraction:
+            start = latest_at
+    return start
+
+
+def _state_id(book_id: str, market_date: date, as_of: datetime, config_hash: str, policy_version: str) -> str:
+    raw = f"{book_id}:{market_date.isoformat()}:{as_of.isoformat()}:{config_hash}:{policy_version}"
     return "pb-risk-state-" + hashlib.sha256(raw.encode()).hexdigest()[:40]
 
 
 def calculate_and_persist_daily_risk_state(
     conn, *, book_id: str, market_date: date, as_of: datetime,
     config_hash: str, require_reconciled: bool = True,
+    resume_rebases_peak_at_drawdown: Decimal | None = None,
 ) -> DailyRiskState:
-    """Build and atomically append one risk-state observation from storage."""
+    """Build and atomically append one risk-state observation from storage.
+
+    The drawdown peak is the book's lifetime peak. A book whose drawdown breaker must be re-armed by the
+    operator passes its breaker fraction as `resume_rebases_peak_at_drawdown`; see
+    `_peak_start_after_resumes`. Without that, a resumed book in cash could never trade again."""
     if as_of.tzinfo is None:
         raise DailyRiskStateError("as_of must be timezone-aware")
     if as_of.date() != market_date:
@@ -136,15 +167,26 @@ def calculate_and_persist_daily_risk_state(
         row for row in repo.list_snapshots(conn, book_id)
         if datetime.fromisoformat(row["as_of"]) <= as_of
     ]
-    complete_equities = [
-        Decimal(row["net_liquidation_value_usd"])
+    complete = [
+        (datetime.fromisoformat(row["as_of"]), Decimal(row["net_liquidation_value_usd"]))
         for row in snapshots
         if row["valuation_status"] == VALUATION_COMPLETE
         and row["net_liquidation_value_usd"] is not None
     ]
-    if not complete_equities:
+    policy_version = DAILY_RISK_POLICY_VERSION
+    if resume_rebases_peak_at_drawdown is not None:
+        policy_version = RESUME_REBASED_PEAK_POLICY_VERSION
+        resumed_at = [
+            datetime.fromisoformat(row["created_at"])
+            for row in repo.list_book_safety_events(conn, book_id)
+            if row["state"] == "RESUMED" and datetime.fromisoformat(row["created_at"]) <= as_of
+        ]
+        start = _peak_start_after_resumes(complete, resumed_at, resume_rebases_peak_at_drawdown)
+        if start is not None:
+            complete = [item for item in complete if item[0] >= start]
+    if not complete:
         raise DailyRiskStateError("historical peak equity is unavailable")
-    peak_equity = max(complete_equities)
+    peak_equity = max(equity for _, equity in complete)
 
     external_flow = sum(
         (
@@ -178,7 +220,7 @@ def calculate_and_persist_daily_risk_state(
         raise DailyRiskStateError(f"risk state is unreconciled: {reconciliation_status}")
 
     state = DailyRiskState(
-        risk_state_id=_state_id(book_id, market_date, as_of, config_hash),
+        risk_state_id=_state_id(book_id, market_date, as_of, config_hash, policy_version),
         book_id=book_id, market_date=market_date, as_of=as_of,
         start_of_day_equity=start_equity, current_equity=current_equity,
         realized_pnl_today=realized_today, unrealized_pnl_today=unrealized_today,
@@ -188,7 +230,7 @@ def calculate_and_persist_daily_risk_state(
         valuation_status=current["valuation_status"],
         source_snapshot_ids=(baseline["snapshot_id"], current["snapshot_id"]),
         reconciliation_status=reconciliation_status,
-        calculation_policy_version=DAILY_RISK_POLICY_VERSION,
+        calculation_policy_version=policy_version,
         config_hash=config_hash, created_at=as_of,
     )
     with transaction(conn):

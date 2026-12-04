@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -46,7 +46,7 @@ from .alpaca_history import AlpacaHistoricalDataProvider, warmup_start
 from .configuration import BacktestConfiguration
 from .models import BacktestError, HistoricalBar
 from .screening_profile import profile_hash
-from .signal_replay import replay_signals
+from .signal_replay import ReplayResult, replay_signals
 from .strategy_backtest_runner import MEAN_REVERSION_NOTE, _jsonable, acquire_snapshot, build_strategy
 from .volatile_swing_baselines import (
     GATE_MAX_DRAWDOWN,
@@ -283,6 +283,43 @@ def _in_window(signals: Sequence[StrategySignal], start: date, end: date) -> tup
     )
 
 
+def load_bars(
+    provider, symbols: Iterable[str], *, start: date, end: date,
+) -> dict[str, tuple[HistoricalBar, ...]]:
+    """Every symbol's bars in [start, end] as the provider knows them at the end of `end`; a symbol with
+    none is left out. Shared by the report runner and the daily candidates so both read bars alike."""
+    end_of_data = datetime.combine(end, time(23, 59, 59), tzinfo=timezone.utc)
+    bars: dict[str, tuple[HistoricalBar, ...]] = {}
+    for symbol in sorted(set(symbols)):
+        found = provider.bars(symbol=symbol, start=start, end=end, as_of=end_of_data)
+        if found:
+            bars[symbol] = found
+    return bars
+
+
+def replay_universe(
+    config: VolatileSwingConfig, start: date, end: date, *, universe: Mapping[date, Any],
+    earnings: Mapping[str, tuple[date, ...]], covered: Collection[str], provider, benchmark: str,
+    screening_config, on_evaluation=None,
+) -> tuple[tuple[str, ...], ReplayResult | None]:
+    """Drive the scanner over [start, end]: every symbol the universe screen kept in any session of the
+    window, through `replay_signals` with the warm-up the backtest uses. Returns (scanned symbols, replay);
+    the replay is None when no symbol was eligible. The one place the scanner is driven for volatile_swing:
+    the backtest (`run_configuration`) and the forward daily candidates both call it, so they cannot drift."""
+    scan_symbols = tuple(sorted({
+        symbol for day, session in universe.items() if start <= day <= end for symbol in session.eligible
+    }))
+    if not scan_symbols:
+        return scan_symbols, None
+    strategy = VolatileSwingStrategy(config, universe=universe, earnings=earnings, earnings_covered=covered)
+    replay = replay_signals(
+        strategy=strategy, provider=provider, symbols=scan_symbols, start=start, end=end,
+        history_start=warmup_start(start), screening_config=screening_config, benchmark_symbol=benchmark,
+        on_evaluation=on_evaluation,
+    )
+    return scan_symbols, replay
+
+
 def run_configuration(
     config: VolatileSwingConfig, label: str, start: date, end: date, *, universe: Mapping[date, Any],
     earnings: Mapping[str, tuple[date, ...]], covered: Collection[str], provider, bars: Mapping[str, Any],
@@ -292,16 +329,12 @@ def run_configuration(
 
     Shared by the report runner and the Step 5 in-sample sweep. Only bars the `provider` returns for the
     window are used, so a provider clamped to the in-sample end keeps out-of-sample bars out entirely."""
-    scan_symbols = tuple(sorted({
-        symbol for day, session in universe.items() if start <= day <= end for symbol in session.eligible
-    }))
-    strategy = VolatileSwingStrategy(config, universe=universe, earnings=earnings, earnings_covered=covered)
+    scan_symbols, replay = replay_universe(
+        config, start, end, universe=universe, earnings=earnings, covered=covered, provider=provider,
+        benchmark=benchmark, screening_config=screening_config,
+    )
     signals: tuple[StrategySignal, ...] = ()
-    if scan_symbols:
-        replay = replay_signals(
-            strategy=strategy, provider=provider, symbols=scan_symbols, start=start, end=end,
-            history_start=warmup_start(start), screening_config=screening_config, benchmark_symbol=benchmark,
-        )
+    if replay is not None:
         signals = _rank_signals(_in_window(replay.signals, start, end))
     traded = tuple(sorted({benchmark, *(s for s in scan_symbols if s in bars)}))
     engine_config = volatile_swing_backtest_configuration(
@@ -329,8 +362,8 @@ def run_volatile_swing_report(
 ) -> dict[str, Any]:
     """Run every setup out of sample, the ten grid configurations in sample, and the baselines.
 
-    Returns the `build_report` dict. Backtest-only: `load_volatile_swing_config` refuses any
-    `strategy_controls.volatile_swing.mode` other than `backtest`. `frozen_config_ids` (at most one per
+    Returns the `build_report` dict. A backtest whatever `strategy_controls.volatile_swing.mode` says: it
+    reads only the scanner settings and never reaches a paper book. `frozen_config_ids` (at most one per
     setup) applies those grid points to the OOS run; empty uses the configuration file as written, each
     setup judged on its own."""
     base = load_volatile_swing_config(strategy_config_path)
@@ -362,12 +395,7 @@ def run_volatile_swing_report(
         delisted=delisted,
     )
     provider = AlpacaHistoricalDataProvider(snapshot)
-    end_of_data = datetime.combine(oos_end, time(23, 59, 59), tzinfo=timezone.utc)
-    bars: dict[str, tuple[HistoricalBar, ...]] = {}
-    for symbol in sorted({*names, benchmark}):
-        found = provider.bars(symbol=symbol, start=snapshot.fetch_start, end=oos_end, as_of=end_of_data)
-        if found:
-            bars[symbol] = found
+    bars = load_bars(provider, {*names, benchmark}, start=snapshot.fetch_start, end=oos_end)
     if benchmark not in bars:
         raise BacktestError(f"no bars for benchmark {benchmark}")
 

@@ -163,12 +163,31 @@ dated on or before the session; each symbol's exclusion reasons are stable codes
 ## volatile_swing scanner and config (volatile-swing Step 2)
 
 `config/strategies.yaml` has a `volatile_swing:` block and
-`strategy_controls.volatile_swing: {mode: backtest}`. The loader refuses `paper`,
-`shadow` and `live` for it and the global `activation_stage` is unchanged; the
-strategy is not in `SUPPORTED_STRATEGIES`, the selector or the paper bridge. The
-first five keys are the tuning grid and the committed values are placeholders, not a
-chosen winner. `enabled_setups` (`[A]`, `[B]` or `[A, B]`) lets one grid configuration
-run a single setup; when both are enabled and both fire, setup A wins.
+`strategy_controls.volatile_swing: {mode: backtest}`. The strategy is not in
+`SUPPORTED_STRATEGIES` or the selector. The first five keys are the tuning grid.
+`enabled_setups` (`[A]`, `[B]` or `[A, B]`) lets one grid configuration run a single
+setup; when both are enabled and both fire, setup A wins.
+
+**Modes (Step 6A.1, plan amendment A1).** The controls entry accepts `backtest`,
+`shadow` or `paper` and the same settings as the other strategies; `live` is refused,
+and a strategy stage past the global `activation_stage` is refused. A missing entry or
+`mode` means `backtest`. The loaded controls are in `StrategyConfig.research_controls`,
+not `controls`, so the existing `strategy-paper-cycle` never acts on a `volatile_swing`
+signal. The committed mode stays `backtest` and the committed global stage is unchanged;
+moving either is the operator's config change, never a task's.
+
+**Paper parameters (unvalidated).** The committed values are setup A = `A_rsi15_sma5`
+(`setup_a_rsi2_entry: 15`, `setup_a_exit_sma_days: 5`) and setup B =
+`B_frac0.20_midpoint`. Setup A lost money in sample and setup B never reached 100 trades
+(plan section 5.1); the out-of-sample gate has not been run.
+
+**Config hashes.** Moving `setup_a_rsi2_entry` from 10 to 15 changes the `volatile_swing`
+block's `configuration_hash` and the whole-file `config_hash`. A later `sweep` or report
+therefore records a new configuration hash, and the setup B grid runs (which keep the
+file's setup A values in their signal hash) get new run IDs than the 2026-12-03 sweep.
+The freeze binding `strategy_config_sha256` leaves out the five grid keys, so this
+change alone does not move it; changing any other `volatile_swing` setting does. The
+other strategies' hashes and run IDs are unaffected.
 
 The scanner (`strategies/volatile_swing.py`) is evaluated as of `context.now`: bars
 not yet available are ignored, and indicators read a bounded trailing window. The
@@ -210,7 +229,8 @@ supplied signals; the volatile_swing runner passes each session's signals ranked
 `trading_research.backtesting.volatile_swing_report.run_volatile_swing_report()` is the
 backtest-only runner entry (it is not in `SUPPORTED_STRATEGIES` and has no CLI flag, so
 the generic `backtest-strategy` reports are unchanged). It calls
-`load_volatile_swing_config`, which refuses any mode but `backtest`, then reads only a
+`load_volatile_swing_config` for the scanner settings (a backtest whatever the
+configured mode), then reads only a
 snapshot (`data_source="fixture"` offline, or `"alpaca"` with an operator-fetched
 snapshot), `data/alpaca-assets.csv` and the earnings CSV. For each setup it runs the
 out-of-sample window; it also runs all ten grid configurations (`GRID_IDS`, e.g.
@@ -241,8 +261,8 @@ committing the freeze is the operator's act. The tooling is
 `trading_research.backtesting.volatile_swing_step7` (entry `scripts/volatile_swing_step7.py`);
 it reuses the lock, atomic write and `committed_revision` helpers of
 `intraday_gap_step7`, and leaves the earnings-gap CLI and ledger unchanged. It is not wired
-to the generic `backtest-strategy` command, the selector or the paper bridge, and the
-loader still refuses any `volatile_swing` mode except `backtest`. Plan:
+to the generic `backtest-strategy` command, the selector or the paper bridge; it is a
+backtest whatever the configured `volatile_swing` mode. Plan:
 [`../volatile-swing-plan.md`](../volatile-swing-plan.md) Step 5. Research output only,
 not financial advice.
 

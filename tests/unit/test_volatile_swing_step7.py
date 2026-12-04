@@ -495,16 +495,20 @@ def test_sweep_and_oos_never_fetch_a_missing_alpaca_snapshot(tmp_path):
     assert not missing.exists()
 
 
-def test_sweep_refuses_a_non_backtest_mode(tmp_path, world):
-    from trading_research.strategies.config import DEFAULT_STRATEGY_CONFIG_PATH, StrategyConfigError
+def test_sweep_is_a_backtest_whatever_the_configured_mode_says(tmp_path, world):
+    # Step 6 (amendment A1): shadow and paper are valid modes; the in-sample sweep reads only the scanner
+    # settings, so its results do not depend on the mode.
+    from trading_research.strategies.config import DEFAULT_STRATEGY_CONFIG_PATH
 
     text = DEFAULT_STRATEGY_CONFIG_PATH.read_text().replace(
         "  volatile_swing:\n    mode: backtest", "  volatile_swing:\n    mode: paper", 1,
     )
     path = tmp_path / "strategies.yaml"
     path.write_text(text)
-    with pytest.raises(StrategyConfigError, match="research-only"):
-        vs7.run_in_sample_sweep(symbols=SYMBOLS, in_sample=IN_SAMPLE, **{**world["common"], "strategy_config_path": path})
+    again = vs7.run_in_sample_sweep(
+        symbols=SYMBOLS, in_sample=IN_SAMPLE, **{**world["common"], "strategy_config_path": path},
+    )
+    assert again.rows == world["sweep"].rows
 
 
 def test_write_tuning_outputs_writes_summary_markdown_and_a_template_only_with_a_winner(tmp_path, world):
@@ -833,10 +837,12 @@ def test_runbook_gives_the_exact_operator_commands_and_says_claude_does_not_run_
     assert "section 5.1" in lowered and "one out-of-sample run" in lowered
 
 
-def test_plan_section_5_1_is_still_unfilled_and_steps_2_to_5_are_marked_pending_operator_run():
+def test_plan_section_5_1_records_the_in_sample_sweep_and_leaves_the_oos_run_unspent():
     text = PLAN.read_text()
     section = text[text.index("#### 5.1 Step 5 results"):text.index("### Step 6")]
-    assert "Not yet run." in section
+    assert "In-sample sweep, 2026-12-03" in section and "Not frozen; the out-of-sample run was not\ntaken" in section
+    oos_table = section[section.index("| Setup | Frozen commit"):]
+    assert oos_table.strip().count("\n") == 1  # header and separator only: no out-of-sample result recorded
     body = text[text.index("## 5. Build steps"):text.index("## 6. Acceptance gate")]
     assert body.lower().count("implemented, pending operator run") >= 4
     step_1 = body[body.index("### Step 1"):body.index("### Step 2")]

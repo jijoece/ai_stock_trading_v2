@@ -414,8 +414,8 @@ def run_in_sample_sweep(
     """Run the ten pre-registered configurations over the in-sample window only.
 
     The data provider is clamped to the in-sample end: the snapshot may hold later bars (it normally runs to the
-    freeze date) but none of them is requested or returned. Backtest-only: `load_volatile_swing_config` refuses
-    any `strategy_controls.volatile_swing.mode` other than `backtest`."""
+    freeze date) but none of them is requested or returned. A backtest whatever
+    `strategy_controls.volatile_swing.mode` says: it reads only the scanner settings."""
     base = load_volatile_swing_config(strategy_config_path)
     if not base.enabled:
         raise BacktestError("strategy 'volatile_swing' is disabled in the strategy configuration")

@@ -1,10 +1,15 @@
-"""paper-runtime.v2 envelope parsing/serialization.
+"""paper-runtime envelope parsing/serialization (v2 and v3).
 
 JSON Lines over stdin/stdout: exactly one JSON object per line, no pickle,
 no Python object serialization. Strict validation on the way in — unknown
 protocol versions, unknown operations, malformed payloads, and unexpected
 extra top-level fields are all rejected with a structured error rather than
 silently ignored or best-effort-coerced.
+
+Versioning: `paper-runtime.v3` is the current version and adds the
+attached-order operations (`ATTACHED_ORDER_OPERATIONS`). `paper-runtime.v2`
+is still accepted with exactly its original operation set; every response
+echoes the request's protocol version, so a v2 client sees v2 responses.
 """
 from __future__ import annotations
 
@@ -12,10 +17,10 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import PROTOCOL_VERSION
+from . import LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 from .errors import ErrorCode, RuntimeOperationError
 
-SUPPORTED_OPERATIONS = (
+V2_OPERATIONS = (
     "health",
     "capabilities",
     "submit_order",
@@ -36,6 +41,39 @@ SUPPORTED_OPERATIONS = (
     "GET_ACCOUNT_SNAPSHOT",
     "LIST_RECENT_ORDERS",
 )
+
+# paper-runtime.v3 (docs/volatile-swing-plan.md Step 6B,
+# docs/alpaca-capability/README.md A2-A4): OTO entries with a GTC stop-market
+# SELL leg, leg-aware reads through the parent, cancel (a parent cancels its
+# held legs), stop replacement (a new broker order id), and plain SELL exits.
+# There is deliberately no bracket operation.
+ATTACHED_ORDER_OPERATIONS = (
+    "SUBMIT_OTO_ORDER",
+    "GET_ORDER_WITH_LEGS",
+    "CANCEL_ATTACHED_ORDER",
+    "REPLACE_STOP_ORDER",
+    "SUBMIT_EXIT_ORDER",
+)
+
+SUPPORTED_OPERATIONS = V2_OPERATIONS + ATTACHED_ORDER_OPERATIONS
+
+OPERATIONS_BY_VERSION: dict[str, tuple[str, ...]] = {
+    LEGACY_PROTOCOL_VERSION: V2_OPERATIONS,
+    PROTOCOL_VERSION: SUPPORTED_OPERATIONS,
+}
+
+
+def operations_for_version(protocol_version: object) -> tuple[str, ...]:
+    """The operation allowlist for one protocol version; fail closed on an
+    unknown version."""
+    if not isinstance(protocol_version, str) or protocol_version not in OPERATIONS_BY_VERSION:
+        raise RuntimeOperationError(
+            ErrorCode.UNKNOWN_PROTOCOL_VERSION,
+            f"unsupported protocol_version {protocol_version!r} — this runtime speaks "
+            f"{list(SUPPORTED_PROTOCOL_VERSIONS)!r}",
+        )
+    return OPERATIONS_BY_VERSION[protocol_version]
+
 
 MAX_REQUEST_BYTES = 65_536
 
@@ -105,15 +143,13 @@ def parse_request_line(line: str) -> RequestEnvelope:
         )
 
     protocol_version = data["protocol_version"]
-    if protocol_version != PROTOCOL_VERSION:
-        raise RuntimeOperationError(
-            ErrorCode.UNKNOWN_PROTOCOL_VERSION,
-            f"unsupported protocol_version {protocol_version!r} — this runtime speaks {PROTOCOL_VERSION!r}",
-        )
+    allowed_operations = operations_for_version(protocol_version)
 
     operation = data["operation"]
-    if operation not in SUPPORTED_OPERATIONS:
-        raise RuntimeOperationError(ErrorCode.UNKNOWN_OPERATION, f"unknown operation {operation!r}")
+    if operation not in allowed_operations:
+        raise RuntimeOperationError(
+            ErrorCode.UNKNOWN_OPERATION, f"unknown operation {operation!r} for {protocol_version}"
+        )
 
     request_id = data["request_id"]
     if not isinstance(request_id, str) or not request_id:
@@ -137,16 +173,35 @@ def build_success_response(
     request: RequestEnvelope, *, runtime_version: str, payload: dict[str, Any]
 ) -> ResponseEnvelope:
     return ResponseEnvelope(
-        protocol_version=PROTOCOL_VERSION, request_id=request.request_id, operation=request.operation,
+        protocol_version=request.protocol_version, request_id=request.request_id, operation=request.operation,
         runtime_version=runtime_version, success=True, retryable=False, error=None, payload=payload,
     )
 
 
+def salvage_protocol_version(line: object) -> str:
+    """Best-effort protocol version for an error response to a request that
+    failed parsing: the request's own version when it is a supported one
+    (so a v2 client still gets a v2-tagged error it can read), otherwise the
+    current version. Never raises."""
+    try:
+        data = json.loads(line) if isinstance(line, str) else None
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        return PROTOCOL_VERSION
+    if isinstance(data, dict):
+        version = data.get("protocol_version")
+        if isinstance(version, str) and version in SUPPORTED_PROTOCOL_VERSIONS:
+            return version
+    return PROTOCOL_VERSION
+
+
 def build_error_response(
     request_id: str, operation: str, *, runtime_version: str, error: RuntimeOperationError,
+    protocol_version: str = PROTOCOL_VERSION,
 ) -> ResponseEnvelope:
+    if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+        protocol_version = PROTOCOL_VERSION
     return ResponseEnvelope(
-        protocol_version=PROTOCOL_VERSION, request_id=request_id, operation=operation,
+        protocol_version=protocol_version, request_id=request_id, operation=operation,
         runtime_version=runtime_version, success=False, retryable=error.retryable,
         error={"code": error.code, "message": error.message}, payload={},
     )

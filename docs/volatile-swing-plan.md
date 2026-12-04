@@ -1,13 +1,15 @@
 # Volatile-Stock Swing Mean-Reversion Strategy — Build Plan
 
-**Status:** Proposed (2026-11-28). Steps 1–5 are implemented as offline code, tests
-and runbooks and are pending the operator's real-data runs (the inactive-asset
-probe, the Alpaca fetch, the in-sample sweep, the freeze commit and the single
-out-of-sample run); section 5.1 is unfilled. Step 6 (paper wiring) is not started
-and `volatile_swing` stays at `mode: backtest`.
-**Stage:** Research only. The strategy is added at `mode: backtest` and stays
-there until this plan's acceptance gate passes. The global
-`activation_stage` in `config/strategies.yaml` does not change.
+**Status:** Proposed (2026-11-28). Steps 1–5 are implemented. The operator ran the
+SIP snapshot fetch and the in-sample sweep on 2026-12-03: every setup A configuration
+lost money in sample and setup B never reached 100 trades (section 5.1). Nothing was
+frozen and the out-of-sample run is unspent. **Amendment A1 (2026-12-03):** the
+operator chose to build Step 6 (paper wiring) without the gate; see Step 6.
+Step 6 is implemented and tested offline only; the strategy remains unvalidated.
+**Stage:** Research only. The committed config keeps `mode: backtest` and the
+global `activation_stage` at `STAGE_2_HISTORICAL_BACKTEST`. Since amendment A1
+the loader also accepts `shadow` and `paper` (never `live`); moving the mode or
+stage is an operator config change.
 **Scope:** Historical backtesting on daily bars of a long-only strategy that
 buys liquid, volatile US stocks when they are short-term oversold and sells
 the rebound, holding 1–10 sessions. If the gate passes, the strategy moves
@@ -189,7 +191,9 @@ lists the exact sessions and results.
   `mode: backtest`. The loader refuses any other mode until Step 6 (test this).
 - Must pass `test_strategies_package_has_no_llm_touching_import`.
 - **Status:** implemented, pending operator run (offline tests pass; the
-  real-data run is Step 5). The loader refuses any mode but `backtest`.
+  real-data run is Step 5). Until Step 6 the loader refused any mode but
+  `backtest`; since amendment A1 it accepts `shadow` and `paper` and still
+  refuses `live`.
 
 ### Step 3 — Engine options and costs
 
@@ -235,19 +239,103 @@ lists the exact sessions and results.
 
 #### 5.1 Step 5 results
 
-Not yet run.
+**In-sample sweep, 2026-12-03** (2018-01-01 to 2023-12-31; SIP snapshot
+`36f5f4bb…`, 5,824 symbols from 2017-02-21; asset CSV `3ed36706…`; SEC 8-K
+Item 2.02 earnings CSV `40d691c7…`, 3,822 symbols covered; strategy config
+`d7348f63…`).
+
+| Configuration | Trades | Sharpe | Expectancy ($/trade) | Max DD | Total return |
+|---|---|---|---|---|---|
+| `A_rsi5_sma3` | 553 | −0.40 | −17.82 | 15.1% | −9.9% |
+| `A_rsi5_sma5` | 439 | −0.57 | −31.63 | 16.2% | −13.9% |
+| `A_rsi10_sma3` | 901 | −0.20 | −7.66 | 15.3% | −6.9% |
+| `A_rsi10_sma5` | 530 | −0.21 | −11.36 | 15.5% | −6.0% |
+| `A_rsi15_sma3` | 1,029 | −0.12 | −4.99 | 16.3% | −5.1% |
+| `A_rsi15_sma5` | 802 | −0.12 | −6.32 | 16.1% | −5.1% |
+| `B_frac0.10_midpoint` | 11 | 0.03 | 7.23 | 1.0% | 0.1% |
+| `B_frac0.10_top` | 11 | 0.16 | 47.32 | 0.8% | 0.5% |
+| `B_frac0.20_midpoint` | 22 | 0.56 | 110.06 | 1.2% | 2.4% |
+| `B_frac0.20_top` | 22 | 0.53 | 112.16 | 1.2% | 2.5% |
+
+The winner rule picks `A_rsi15_sma5` for setup A (negative Sharpe and
+expectancy); setup B has no winner. Not frozen; the out-of-sample run was not
+taken. The earnings guard excludes almost every delisted name (866 of 869 have
+no SEC ticker mapping), so the in-sample universe leans to survivors. Neither
+setup has evidence of an edge.
 
 | Setup | Frozen commit | Parameters | OOS run ID | Trades | Expectancy | Sharpe | Max DD | Random p95 Sharpe | Verdict |
 |---|---|---|---|---|---|---|---|---|---|
 
-### Step 6 — Paper wiring (only after the gate passes)
+### Step 6 — Paper wiring
 
-- Allow `mode: paper` for `volatile_swing`.
-- The 10% strategy circuit breaker (D18) on its paper book.
-- The D17 cadence through the existing paper bridge, with GTC broker-held
-  stops per ADR 0010 A3.
-- Stage progression 3 → 7 per [`runbooks/strategy-paper-testing.md`](runbooks/strategy-paper-testing.md),
-  ending with the D19 soak.
+**Amendment A1 (2026-12-03).** The plan required the out-of-sample gate to
+pass first. It has not been run, and the in-sample result is negative (section
+5.1). The operator decided to build Step 6 anyway, on Alpaca paper only. This
+overrides the gate for building the code; it is not evidence that the strategy
+works. Stage moves, scheduler activation, the overnight GTC check and every
+credentialed run stay operator-only. Live trading stays out of scope (D3).
+
+Paper parameters: setup A uses the in-sample best, `A_rsi15_sma5`; setup B
+keeps its pre-registered default (`B_frac0.20_midpoint`). Both are unvalidated.
+
+**6A — Local simulated paper book (stages 3–5).**
+
+- `volatile_swing` may be configured `shadow` or `paper` (not only `backtest`);
+  `live` stays refused.
+- A daily candidates command for one closed session: universe screen
+  (section 4.1) from a recent-history snapshot of the asset CSV's candidates,
+  the earnings guard from the SEC date CSV, the scanner, and every evaluation
+  appended to `strategy_signals`.
+- Its own paper book: a dedicated paper-books config file and database, so its
+  equity, positions and breaker are separate from every other book. Sizing is
+  0.75% risk per trade, at most 6 open positions and 10% of equity per symbol
+  (D12).
+- Exits in the paper lifecycle match the backtest (D9): the fixed 3×ATR stop
+  (no trailing, no target), the setup's signal exit at the next session, and
+  the 5-session time stop.
+- The 10% drawdown circuit breaker (D18): the book's drawdown limit pauses new
+  entries; exits keep working; the operator resumes it.
+- Runbook entries for the D17 cadence (scan after the close, entries for the
+  next session) and stages 3–5. The operator activates any schedule.
+- **Status (6A):** implemented and tested offline; never run on real data.
+  The commands are `volatile-swing-candidates` and
+  `volatile-swing-paper-cycle`, with `config/paper_books.volatile_swing.yaml`
+  and `data/volatile-swing-paper.sqlite3`. The committed config keeps the
+  global stage at `STAGE_2_HISTORICAL_BACKTEST` and the mode at `backtest`,
+  so both commands refuse until the operator moves them. Steps:
+  [runbook](runbooks/strategy-paper-testing.md#volatile_swing-daily-cadence-and-stage-switches).
+
+**6B — Broker-held GTC stops on Alpaca paper (stages 6–7).** This is the
+subset of the automated-trading plan's Phases 4–5 that `volatile_swing`
+needs, on Alpaca paper only.
+
+- **Operator gate first:** show on Alpaca paper that a GTC OTO stop survives a
+  session close
+  ([`alpaca-capability/README.md`](alpaca-capability/README.md) leaves this
+  open). Until it is shown, no 6B code is used against the broker.
+- OTO entries (GTC limit entry plus a GTC stop leg; a DAY entry cannot carry a
+  GTC stop), cancelled if unfilled at the end of the signal's validity window.
+- A coverage check after every fill: uncovered quantity triggers the
+  corrective exit and halts new entries (ADR 0010 A5).
+- Signal and time exits by the ADR 0010 A4 option 2 sequence (cancel the
+  stop, confirm, sell, confirm; re-place the stop and alert on failure).
+- Leg-aware reconciliation, orphan-leg cleanup, and a kill switch that never
+  cancels a stop. One share per entry until partial-fill coverage is shown.
+- Stage 7 soak to the D19 exit criteria.
+
+- **Status (6B):** implemented and tested offline against the deterministic
+  paper-runtime gateway only, disabled by default; nothing has run against
+  Alpaca. The order manager (`paper_books/attached_order_manager.py`) has
+  OTO GTC entries, validity-window cancels, the coverage check with one
+  corrective sell, A4 option 2 exits, leg-aware reconciliation with orphan
+  cleanup, and broker-fill recording. The overnight GTC check tooling is
+  `scripts/volatile_swing_overnight_gtc_check.py` (`place`, `observe`,
+  `flatten`; operator only, **not yet run**, so the gate stays closed). The
+  read-only D19 report is `scripts/volatile_swing_soak_report.py`. Still open
+  before stage 6 can run: broker fills are not applied to the local book
+  ledger (so local signal and time exits and the breaker do not see broker
+  positions), and the manager has no CLI or scheduled entry. Operator steps:
+  [stages 6 and 7 runbook](runbooks/strategy-paper-testing.md#stages-6-and-7-for-volatile_swing-alpaca-paper-broker-held-stops).
 
 ## 6. Acceptance gate (out of sample, after costs)
 
@@ -267,8 +355,11 @@ The context baselines are reported but do not decide the gate.
 ## 7. Safety boundaries
 
 - New modules live under `strategies/` and `backtesting/`, with no model calls.
-- `volatile_swing` starts at `mode: backtest`; the loader refuses `paper`
-  until Step 6 lands after the gate passes.
+- `volatile_swing` starts at `mode: backtest`. The plan had the loader refuse
+  `paper` until the gate passed; amendment A1 lifted that for Alpaca paper
+  only. `live` stays refused (`LIVE_MODE_AVAILABLE` is false), and the
+  broker-held stop path (6B) ships disabled behind the operator's overnight
+  GTC check.
 - Steps 1–5 add no broker call, model call, or scheduler entry.
 - Every credentialed action is operator-run (D23).
 - Real-money trading is out of scope.
