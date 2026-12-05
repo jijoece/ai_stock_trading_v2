@@ -443,7 +443,10 @@ class EntryPlan:
 
 def _entry_plan(
     conn, *, config, strategy_config, book_id: str, intent_id: str, for_submission: bool = True,
+    one_share: bool | None = None,
 ) -> EntryPlan:
+    """`one_share` overrides the configured sizing; only `_plan_for` passes it, to rebuild an entry that was
+    submitted under a sizing setting since changed. A new submission always uses the current setting."""
     intent = repo.load_order_intent(conn, book_id, intent_id)
     if intent is None:
         raise eb.ExternalPaperError("INTENT_NOT_FOUND", f"paper intent {intent_id!r} was not found in book {book_id}")
@@ -472,7 +475,9 @@ def _entry_plan(
     if not (Decimal("0") < stop_price < limit_price):
         # No entry without a protective stop below the entry.
         raise eb.ExternalPaperError("STOP_INVALID", "the signal's stop is not a positive price below the entry limit")
-    order_quantity = 1 if config.external_broker.attached_orders.one_share_per_entry else int(quantity)
+    if one_share is None:
+        one_share = config.external_broker.attached_orders.one_share_per_entry
+    order_quantity = 1 if one_share else int(quantity)
     broker_notional = limit_price * order_quantity
     # The caps gate a new submission only; a later, lower cap must never stop
     # an existing position's stop, exit or coverage from being managed.
@@ -855,11 +860,17 @@ def _exit_active(conn, view: EntryView) -> bool:
 
 
 def _plan_for(conn, *, config, strategy_config, book_id: str, entry_client_id: str, intent_id: str) -> EntryPlan:
-    plan = _entry_plan(conn, config=config, strategy_config=strategy_config, book_id=book_id, intent_id=intent_id,
-                       for_submission=False)
-    if plan.client_order_id != entry_client_id:
-        raise eb.ExternalPaperError("FROZEN_INTENT_MISMATCH", "intent no longer derives its submitted client order id")
-    return plan
+    """Rebuild a tracked entry's plan from the identity it was submitted with. The submitted quantity is part of
+    that identity and follows `one_share_per_entry` at submission time; the operator may have changed the setting
+    since, so either sizing is accepted when it derives the stored client order id (which commits to the rest of
+    the frozen intent too). Anything else is still a mismatch."""
+    configured = config.external_broker.attached_orders.one_share_per_entry
+    for one_share in (configured, not configured):
+        plan = _entry_plan(conn, config=config, strategy_config=strategy_config, book_id=book_id,
+                           intent_id=intent_id, for_submission=False, one_share=one_share)
+        if plan.client_order_id == entry_client_id:
+            return plan
+    raise eb.ExternalPaperError("FROZEN_INTENT_MISMATCH", "intent no longer derives its submitted client order id")
 
 
 def _child_order(

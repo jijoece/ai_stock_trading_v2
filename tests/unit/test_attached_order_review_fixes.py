@@ -10,9 +10,11 @@ import pytest
 
 from tests.unit.test_attached_order_manager import (
     AFTER_CLOSE,
+    BOOK,
     IN_SESSION,
     ChildError,
     Harness,
+    paper_config,
     seed_intent,
 )
 from trading_paper_runtime import deterministic_gateway
@@ -425,6 +427,40 @@ def test_a_multi_share_fill_within_the_submission_session_is_recorded(tmp_path, 
     (row,) = _parent_fills(h)
     assert row["quantity"] == "3"
     assert manager._session_of(manager._parse_ts(row["filled_at"])) == WEDNESDAY
+
+
+# ---- sizing setting changed after submission --------------------------------------------------------
+
+
+@pytest.mark.parametrize("submitted_one_share", [True, False])
+def test_entries_stay_managed_after_the_one_share_setting_changes(tmp_path, monkeypatch, submitted_one_share):
+    # The entry's identity (and client order id) includes the quantity it was submitted with; rebuilding it from
+    # the current setting would stop its stop, coverage and exit from being managed.
+    h = Harness(tmp_path, monkeypatch, one_share=submitted_one_share)
+    seed_intent(h.conn)                                        # a 3-share intent
+    h.submit()
+    parent = h.parent()
+    submitted = parent.quantity
+    assert submitted == (1 if submitted_one_share else 3)
+    h.gateway.fill_attached(parent.broker_order_id, quantity=submitted, price="50.00")
+    h.clock.now = IN_SESSION
+    h.config = paper_config(one_share=not submitted_one_share)
+    (managed,) = h.manage()["results"]
+    assert managed["status"] == "OK" and managed["held"] == submitted == managed["covered"]
+    assert manager.STATUS_MANAGER_FAULT not in {
+        row["status"] for row in h.conn.execute("SELECT status FROM paper_external_reconciliations")}
+    assert h.exit()["exit"] == "WORKING"
+    (sell,) = h.orders("MARKET")
+    assert sell.quantity == submitted
+
+
+def test_an_unknown_entry_identity_is_still_refused(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch)
+    seed_intent(h.conn)
+    with pytest.raises(manager.eb.ExternalPaperError) as excinfo:
+        manager._plan_for(h.conn, config=h.config, strategy_config=h.strategy, book_id=BOOK,
+                          entry_client_id="vsa-baseline-e-not-a-derived-id", intent_id="intent-1")
+    assert excinfo.value.code == "FROZEN_INTENT_MISMATCH"
 
 
 # ---- OTO read-back must show a protecting leg ------------------------------------------------------
