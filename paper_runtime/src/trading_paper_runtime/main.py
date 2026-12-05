@@ -14,7 +14,12 @@ from .configuration import load_runtime_configuration
 from .dispatcher import Dispatcher
 from .errors import RuntimeOperationError
 from .logging_config import configure_logging
-from .protocol import build_error_response, build_success_response, parse_request_line
+from .protocol import (
+    build_error_response,
+    build_success_response,
+    parse_request_line,
+    salvage_protocol_version,
+)
 
 
 def _build_gateway(config):
@@ -50,6 +55,9 @@ def run(stdin=None, stdout=None, gateway_factory=_build_gateway) -> int:
             continue
         request_id = "unknown"
         operation = "unknown"
+        # Error responses echo the request's own (supported) protocol
+        # version, so a paper-runtime.v2 client keeps receiving v2 lines.
+        protocol_version = salvage_protocol_version(line)
         try:
             request = parse_request_line(line)
             request_id, operation = request.request_id, request.operation
@@ -59,6 +67,7 @@ def run(stdin=None, stdout=None, gateway_factory=_build_gateway) -> int:
             logger.warning("request failed: code=%s message=%s", exc.code, exc.message)
             response = build_error_response(
                 request_id, operation, runtime_version=RUNTIME_VERSION, error=exc,
+                protocol_version=protocol_version,
             )
         except Exception as exc:  # never let an unexpected exception crash the read loop
             logger.error("unexpected error handling request (type=%s)", type(exc).__name__)
@@ -66,6 +75,7 @@ def run(stdin=None, stdout=None, gateway_factory=_build_gateway) -> int:
 
             response = build_error_response(
                 request_id, operation, runtime_version=RUNTIME_VERSION,
+                protocol_version=protocol_version,
                 error=RuntimeOperationError(
                     ErrorCode.INTERNAL_ERROR, "unexpected isolated runtime error", retryable=False,
                 ),

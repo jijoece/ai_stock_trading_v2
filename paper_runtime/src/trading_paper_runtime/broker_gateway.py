@@ -10,8 +10,11 @@ in this package.
 """
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
+from .attached_orders import (
+    AttachedOrderPayload, ExitOrderRequest, OtoOrderRequest, StopReplaceRequest, StopReplaceResult,
+)
 from .models import AccountSnapshotPayload, FillPayload, OrderIntentPayload, OrderSnapshotPayload, PositionSnapshotPayload
 
 
@@ -56,4 +59,38 @@ class BrokerGateway(Protocol):
         ...
 
     def cancel_order(self, client_order_id: str) -> OrderSnapshotPayload:
+        ...
+
+
+@runtime_checkable
+class AttachedOrderGateway(Protocol):
+    """paper-runtime.v3 attached-order operations (docs/volatile-swing-plan.md
+    Step 6B). A gateway that does not implement all of these cannot serve the
+    v3 attached-order operations; the dispatcher fails closed for it.
+
+    Every method returns broker truth read back after the action, never an
+    optimistic projection of what the action should have done."""
+
+    def submit_oto_order(self, request: OtoOrderRequest) -> AttachedOrderPayload:
+        """GTC LIMIT BUY parent + GTC stop-market SELL leg, exactly once per
+        `request.client_order_id`; a replay returns the existing order tree."""
+        ...
+
+    def get_order_tree(
+        self, *, client_order_id: str | None = None, broker_order_id: str | None = None,
+    ) -> AttachedOrderPayload | None:
+        """Nested read: an OTO parent carries its legs."""
+        ...
+
+    def cancel_attached_order(self, broker_order_id: str) -> AttachedOrderPayload:
+        """Cancel one order; cancelling a parent cancels its held legs."""
+        ...
+
+    def replace_stop_order(self, request: StopReplaceRequest) -> StopReplaceResult:
+        """Replace a stop's price; the broker assigns a new order id."""
+        ...
+
+    def submit_exit_order(self, request: ExitOrderRequest) -> AttachedOrderPayload:
+        """A plain SELL (LIMIT, MARKET, or GTC STOP), exactly once per
+        `request.client_order_id`."""
         ...

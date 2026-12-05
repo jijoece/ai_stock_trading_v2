@@ -303,16 +303,17 @@ def ledger_path(frozen_path: Path) -> Path:
     return frozen_path.with_name(frozen_path.stem + ".oos-ledger.json")
 
 
-def read_ledger(frozen_path: Path) -> dict:
+def read_ledger(frozen_path: Path, *, schema: str = LEDGER_SCHEMA) -> dict:
+    """`schema` lets another strategy (volatile_swing) reuse the ledger under its own document schema."""
     p = ledger_path(frozen_path)
     if not p.exists():
-        return {"schema": LEDGER_SCHEMA, "runs": {}}
+        return {"schema": schema, "runs": {}}
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise Step7Error("OOS_LEDGER_INVALID", f"{p} is unreadable; restore it from version control")
-    if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA or not isinstance(doc.get("runs"), dict):
-        raise Step7Error("OOS_LEDGER_INVALID", f"{p} is not a {LEDGER_SCHEMA} document")
+    if not isinstance(doc, dict) or doc.get("schema") != schema or not isinstance(doc.get("runs"), dict):
+        raise Step7Error("OOS_LEDGER_INVALID", f"{p} is not a {schema} document")
     return doc
 
 
@@ -352,29 +353,33 @@ def _refuse_different(variant: str, prior: Mapping[str, Any]) -> Step7Error:
     )
 
 
-def reserve_run(frozen_path: Path, variant: str, entry: Mapping[str, Any]) -> None:
+def reserve_run(frozen_path: Path, variant: str, entry: Mapping[str, Any], *,
+                schema: str = LEDGER_SCHEMA, refuse_committed: bool = False) -> None:
     """Atomically claim the variant's single out-of-sample run for `entry["run_id"]` before any
     report is published. Refuses a different run ID whether the prior entry is committed or still
     pending (interrupted). The identical deterministic run ID may proceed: it re-publishes the same
-    report and completes a pending entry."""
+    report and completes a pending entry. With `refuse_committed` (volatile_swing: one single run) even
+    the identical run ID is refused once the entry is committed; only a pending one can be completed."""
     run_id = entry.get("run_id")
     if not isinstance(run_id, str) or not run_id:
         raise Step7Error("OOS_LEDGER_INVALID", "an out-of-sample reservation needs a run_id")
     with ledger_lock(frozen_path):
-        doc = read_ledger(frozen_path)
+        doc = read_ledger(frozen_path, schema=schema)
         prior = doc["runs"].get(variant)
         if prior is not None:
-            if prior.get("run_id") != run_id:
+            if prior.get("run_id") != run_id or (
+                refuse_committed and prior.get("status", STATUS_COMMITTED) == STATUS_COMMITTED
+            ):
                 raise _refuse_different(variant, prior)
             return  # same deterministic run: already reserved or committed
         doc["runs"][variant] = {**dict(entry), "status": STATUS_PENDING}
         write_json(ledger_path(frozen_path), doc)
 
 
-def commit_run(frozen_path: Path, variant: str, entry: Mapping[str, Any]) -> None:
+def commit_run(frozen_path: Path, variant: str, entry: Mapping[str, Any], *, schema: str = LEDGER_SCHEMA) -> None:
     """Finalize a reserved run after its reports are published. Requires the matching reservation."""
     with ledger_lock(frozen_path):
-        doc = read_ledger(frozen_path)
+        doc = read_ledger(frozen_path, schema=schema)
         prior = doc["runs"].get(variant)
         if prior is None:
             raise Step7Error("OOS_LEDGER_INVALID", f"{variant} has no out-of-sample reservation to commit")

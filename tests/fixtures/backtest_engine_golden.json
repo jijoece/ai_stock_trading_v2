@@ -1,0 +1,115 @@
+{
+  "engine": {
+    "event_catalyst/costs": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "41467d5807cc3b81f37bede4a699405aa61836e047c5c88d72e5b7d047fbcb1f",
+      "run_id": "backtest-52168f998860a588246abb91d1b24609"
+    },
+    "event_catalyst/partial": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "PARTIAL_PROFIT",
+        "STOP_GAP"
+      ],
+      "fills": 82,
+      "payload_sha256": "ef65f85b189e8e6c2a98f53244bb9c11c51d3b2c95ce30ea661a4f5b0a017556",
+      "run_id": "backtest-ea4e31e6841c404c1b6e040ca0dd9ccf"
+    },
+    "event_catalyst/plain": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "fc9315b0db3713970a63b180be7d783ce65d2de5ea26a2e522ef30e09c68c1be",
+      "run_id": "backtest-ba17625b7107ce282014ebc846fbb66d"
+    },
+    "mean_reversion/costs": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "373595e9d9b6630dfc2dedaf68ae2f5871ba53356b6d8e5a29be0de1a9e381b6",
+      "run_id": "backtest-90c8e4338ca4f75feca8b750373df0c4"
+    },
+    "mean_reversion/partial": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "PARTIAL_PROFIT",
+        "STOP_GAP"
+      ],
+      "fills": 82,
+      "payload_sha256": "f79ff95c818ae62ee2a9393f86f18b5a7fa4277934f8d077154a645f9b57f2bb",
+      "run_id": "backtest-30359dfd75aa14b4135121f9bbf98a80"
+    },
+    "mean_reversion/plain": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "8224ae2d07b4be398dd75e9dbaa0e9597905b0875dfac023dba97233936ebcd4",
+      "run_id": "backtest-9f317ee38150454e4441a004adb3beea"
+    },
+    "momentum_breakout/costs": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "cb2cc35f37261311a06b9e6069e5604fef86ea6d8a3e4877dce15666b1bd6b42",
+      "run_id": "backtest-b0d2dc6f1b33f297347bf3e656da39d8"
+    },
+    "momentum_breakout/partial": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "PARTIAL_PROFIT",
+        "STOP_GAP"
+      ],
+      "fills": 82,
+      "payload_sha256": "95bfee2100004a10b9ddae6f6ac802694276b304a0746103859b0c8842d638ce",
+      "run_id": "backtest-86824efde65f11c5c77949478865e831"
+    },
+    "momentum_breakout/plain": {
+      "exit_reasons": [
+        "FINAL_TARGET",
+        "HARD_OR_TRAILING_STOP",
+        "MAXIMUM_HOLDING_PERIOD",
+        "STOP_GAP"
+      ],
+      "fills": 76,
+      "payload_sha256": "2e792c978922f62ffd8eb9abb00566626bc9832598d6b64849c0b61230e0fdfa",
+      "run_id": "backtest-da8ba713b13fbdf4aa03a9772e1bc0cf"
+    }
+  },
+  "runner": {
+    "mean_reversion": {
+      "report_sha256_without_run_id": "fe53f7645952ea9aa372a1a9f80da5316d6c76e33bd981817522c66f4797ef18",
+      "run_id": "backtest-fc6d5b4f08393a2fdb30cb124eadb916"
+    },
+    "momentum_breakout": {
+      "report_sha256_without_run_id": "66c1a20cf4eab34ae58fdef1e525bc07e7638cced3f0a7266e9a4b1cf27ca998"
+    }
+  }
+}

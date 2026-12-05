@@ -1760,6 +1760,33 @@ def test_expired_external_order_reconciles():
     assert cash_ledger.reserved_cash(conn, "BASELINE") == 0
 
 
+def test_partly_filled_day_order_that_expires_records_expired_and_releases_only_the_remainder():
+    conn = connect(":memory:")
+    _seed(conn)
+    cfg, runtime = _config(), FakeRuntime()
+    preview = _preview(conn, runtime, cfg)
+    submit_external_paper_order(
+        conn, book_id="BASELINE", paper_order_intent_id="intent-1", preview_id=preview["preview_id"],
+        operator="alice", reason="paper test", runtime=runtime, config=cfg, clock=lambda: NOW,
+    )
+    runtime.add_fill(1)
+    reconcile_external_paper_order(
+        conn, book_id="BASELINE", runtime=runtime, config=cfg,
+        client_order_id=preview["client_order_id"], clock=lambda: NOW,
+    )
+    assert repo.load_latest_external_order_event(
+        conn, "BASELINE", preview["client_order_id"])["new_state"] == "PARTIALLY_FILLED"
+    runtime.order["status"] = "EXPIRED"  # the DAY order's unfilled remainder ends at the close
+    reconcile_external_paper_order(
+        conn, book_id="BASELINE", runtime=runtime, config=cfg,
+        client_order_id=preview["client_order_id"], clock=lambda: NOW,
+    )
+    assert repo.load_latest_external_order_event(
+        conn, "BASELINE", preview["client_order_id"])["new_state"] == "EXPIRED"
+    assert cash_ledger.reserved_cash(conn, "BASELINE") == 0
+    assert cash_ledger.available_cash(conn, "BASELINE") == Decimal("99960")
+
+
 def test_quantity_mismatch_blocks_further_submission():
     conn = connect(":memory:")
     _seed(conn)

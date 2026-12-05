@@ -2271,6 +2271,13 @@ def record_book_safety_event(
     return cursor.rowcount == 1
 
 
+def list_book_safety_events(conn: sqlite3.Connection, book_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM paper_book_safety_events WHERE book_id = ? ORDER BY created_at, safety_event_id", (book_id,)
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def latest_book_safety_event(conn: sqlite3.Connection, book_id: str) -> dict | None:
     row = conn.execute(
         "SELECT * FROM paper_book_safety_events WHERE book_id = ? ORDER BY created_at DESC, safety_event_id DESC LIMIT 1",

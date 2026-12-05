@@ -1,0 +1,143 @@
+# The volatile_swing strategy's own LOCAL SIMULATED paper book (docs/volatile-swing-plan.md Step 6A.3,
+# D12 and D18; amendment A1: the strategy is UNVALIDATED and lost money in sample).
+#
+# Used only by `volatile-swing-paper-cycle`, with its own database (data/volatile-swing-paper.sqlite3),
+# so its equity, positions and breakers are separate from every other book. Do not point another
+# command at this file or that database. The book is enabled here, but no intent is created until the
+# operator moves the stage and the strategy's mode in config/strategies.yaml. Nothing in this file can
+# reach a broker: external_broker is disabled and allow_live_broker cannot be true.
+version: 1
+
+paper_books:
+  enabled: true
+
+  scheduled_integration:
+    enabled: false
+
+  soak_campaign:
+    enabled: false
+    minimum_market_days: 5
+    minimum_completed_cycles: 10
+    minimum_successful_real_provider_cycles: 5
+    maximum_unresolved_warnings: 0
+    stop_on_blocker: true
+
+  recurring:
+    enabled: false
+    schedule:
+      timezone: America/New_York
+      market_days_only: true
+      hour: 16
+      minute: 30
+    maximum_cycles_per_run: 1
+    maximum_runtime_seconds: 900
+    lease_ttl_seconds: 1200
+    activation_review_max_age_market_days: 10
+    pause_on_safety_block: true
+
+  books:
+    baseline:
+      enabled: true
+      book_id: BASELINE
+      starting_cash_usd: "25000.00"    # D5
+
+    enhanced:
+      enabled: false
+      book_id: ENHANCED
+      starting_cash_usd: "25000.00"
+
+  execution:
+    provider: local_simulated
+    allow_external_paper_broker: false
+    allow_live_broker: false
+
+  external_broker:
+    enabled: false
+    provider: alpaca_paper
+    allow_order_submission: false
+    enabled_book_ids: []
+    require_explicit_preview: true
+    require_recent_preview_seconds: 300
+    maximum_order_notional_usd: "50.00"
+    maximum_daily_notional_usd: "150.00"
+    permitted_order_types:
+      - limit
+    permitted_time_in_force:
+      - day
+    maximum_retry_attempts: 1
+    # Step 6B broker-held GTC stops (paper_books/attached_order_manager.py). DISABLED, and it stays
+    # unusable until every gate condition holds: external_broker enabled for BASELINE with
+    # allow_order_submission, a current recurring-scheduler activation, volatile_swing at mode paper and
+    # stage >= STAGE_6_SUPERVISED_ALPACA_PAPER in config/strategies.yaml, and the operator-recorded
+    # overnight GTC check evidence file below. Only the operator changes any of these.
+    attached_orders:
+      enabled: false
+      overnight_gtc_evidence_path: null    # set by the operator after the overnight GTC check (06g)
+      one_share_per_entry: true             # until partial-fill leg coverage is shown at Alpaca
+      exit_fill_timeout_seconds: 300
+      gtc_stop_max_age_days: 75             # re-place a resting stop before Alpaca's ~90-day GTC expiry
+
+  risk:
+    # D12: with the allocation budget below, quantity = floor(0.75% x equity / (limit - stop)), capped at
+    # 10% of equity; under one share is skipped. At most 6 positions, pending entries included.
+    max_position_weight: "0.10"
+    max_symbol_concentration_weight: "0.10"
+    max_open_positions: 6
+    # The backtest has no order, daily-notional or cash-buffer cap, so these are set where the limits
+    # above bind first (six entries are at most 60% of equity).
+    max_order_notional_usd: "25000.00"
+    max_daily_new_notional_usd: "100000.00"
+    minimum_cash_buffer_weight: "0.00"
+    reject_stale_market_price_seconds: 900
+    max_daily_loss_fraction: "0.03"
+    # D18: a 10% peak-to-trough drawdown pauses new entries until the operator resumes the book. Exits
+    # and stops keep working. In this book's own cycle, a resume that clears such a breach measures the
+    # next drawdown from the equity standing at the resume.
+    max_drawdown_fraction: "0.10"
+    daily_loss_action: PAUSE_NEW_ENTRIES
+    drawdown_action: PAUSE_NEW_ENTRIES
+    require_reconciled_risk_state: true
+    maximum_risk_state_age_seconds: 900
+    allocation:
+      max_risk_per_trade_fraction: "0.0075"
+      # The scanner's prices carry four decimals; a cent tick would round the stop down and size
+      # below the backtest. This is the local risk arithmetic only, not a broker order price.
+      tick_size: "0.0001"
+
+  valuation:
+    price_source: persisted_market_bar
+    maximum_price_age_seconds: 900
+    missing_price_policy: MARK_UNVALUED
+
+  lifecycle:
+    enabled: true
+
+    pending_orders:
+      # An intent made after one close is worked once, at the next session, then expires.
+      expire_after_market_days: 2
+
+    exits:
+      enabled: true
+      # A volatile_swing position exits by the backtest's rules (paper_books/strategy_exits.py): its
+      # signal's fixed stop, signal exit and holding period. These generic values never reach it; they
+      # would apply only to a position with no single signal behind it.
+      stop_loss_percent: "0.08"
+      profit_target_percent: "0.99"    # never applied to volatile_swing (D9); the loader needs a value below 1
+      maximum_holding_market_days: 5
+      exit_on_recommendation_reversal: false
+
+    atr:
+      enabled: false
+
+    trailing_stop:
+      enabled: false
+
+    breakeven:
+      enabled: false
+
+    partial_profit:
+      enabled: false
+
+    soak:
+      minimum_completed_cycles: 10
+      minimum_market_days: 5

@@ -34,9 +34,14 @@ DEFAULT_SIGNAL_VALIDITY_SESSIONS = 1
 
 KNOWN_STRATEGY_IDS = ("momentum_breakout", "mean_reversion", "event_catalyst")
 
-# Research-only strategies. They are deliberately NOT in KNOWN_STRATEGY_IDS: every consumer of
-# `StrategyConfig.controls` (the paper bridge, the paper cycle) iterates the paper-capable ids, and an
-# id absent from a controls entry defaults to mode "paper". A backtest-only id is parsed separately,
+# Research strategies that may be configured `backtest`, `shadow` or `paper` (docs/volatile-swing-plan.md
+# Step 6, amendment A1). Deliberately NOT in KNOWN_STRATEGY_IDS: those ids default to mode "paper" and
+# fill `StrategyConfig.controls`, which the existing paper cycle hands to the paper bridge. These ids are
+# parsed into `StrategyConfig.research_controls`, default to "backtest", and reach a paper path only when
+# that path passes their controls explicitly.
+PAPER_CAPABLE_RESEARCH_IDS = ("volatile_swing",)
+
+# Research-only strategies. Also outside KNOWN_STRATEGY_IDS. A backtest-only id is parsed separately,
 # must be configured `backtest`, and is refused at load time in any other mode.
 BACKTEST_ONLY_STRATEGY_IDS = ("earnings_gap_intraday",)
 

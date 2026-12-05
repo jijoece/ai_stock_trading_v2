@@ -72,6 +72,12 @@ def insert_strategy_signal(conn: sqlite3.Connection, record: StrategySignalRecor
     return False
 
 
+def load_strategy_signal(conn: sqlite3.Connection, strategy_evaluation_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM strategy_signals WHERE strategy_evaluation_id = ?", (strategy_evaluation_id,),
+    ).fetchone()
+
+
 def list_strategy_signals(
     conn: sqlite3.Connection, *, strategy_id: str | None = None, session_date: str | None = None,
     status: str | None = None,

@@ -164,6 +164,13 @@ class RuntimeClient:
     paper mode proven, real-money capability false) before any other
     operation is attempted — there is no degraded/partial mode."""
 
+    # The envelope version this client speaks, and the read-only operations
+    # it may transparently re-issue on a clean child after a timeout. A
+    # subclass (`attached_client.AttachedOrderRuntimeClient`) speaks
+    # paper-runtime.v3; this class is unchanged at v2.
+    protocol_version: str = PROTOCOL_VERSION
+    retryable_on_timeout: frozenset[str] = _RETRYABLE_ON_TIMEOUT
+
     def __init__(
         self,
         command: list[str],
@@ -205,8 +212,10 @@ class RuntimeClient:
                 f"runtime did not answer a health check within {self._startup_timeout_seconds}s"
             ) from exc
         self.last_health = health
-        if health.get("protocol_version") != PROTOCOL_VERSION:
-            raise RuntimeCapabilityError("runtime health protocol version does not match paper-runtime.v2")
+        if health.get("protocol_version") != self.protocol_version:
+            raise RuntimeCapabilityError(
+                f"runtime health protocol version does not match {self.protocol_version}"
+            )
         if not health.get("paper_endpoint_verified"):
             raise RuntimeCapabilityError(
                 "runtime did not verify a paper-trading endpoint — refusing to use it "
@@ -276,14 +285,14 @@ class RuntimeClient:
             # is the documented recovery path for resolving an ambiguous
             # outcome, so it transparently restarts onto a *clean* runtime
             # process first — it never reuses the unhealthy child.
-            if operation not in _RETRYABLE_ON_TIMEOUT:
+            if operation not in self.retryable_on_timeout:
                 raise RuntimeUnavailableError(
                     "runtime transport is unhealthy after a prior request timeout — "
                     "a clean restart (start()) is required before any further request"
                 )
             self.start()
         timeout = timeout if timeout is not None else self._request_timeout_seconds
-        request_id, line = build_request_line(operation, payload)
+        request_id, line = build_request_line(operation, payload, protocol_version=self.protocol_version)
         if not self._transport.is_alive():
             raise RuntimeUnavailableError(
                 f"runtime process is not running — cannot send {operation!r} "
@@ -302,7 +311,7 @@ class RuntimeClient:
             # retryable) restarts onto a clean process above; a mutating
             # operation must never be retried automatically at all.
             self._mark_unhealthy_after_timeout()
-            retryable = operation in _RETRYABLE_ON_TIMEOUT
+            retryable = operation in self.retryable_on_timeout
             raise RuntimeRequestTimeoutError(
                 f"no response to {operation!r} (request_id={request_id}) within {timeout}s", retryable=retryable,
             ) from exc
@@ -317,7 +326,10 @@ class RuntimeClient:
             )
 
         try:
-            response = parse_response_line(raw, expected_request_id=request_id, expected_operation=operation)
+            response = parse_response_line(
+                raw, expected_request_id=request_id, expected_operation=operation,
+                protocol_version=self.protocol_version,
+            )
         except ProtocolViolationError:
             # A response that doesn't match what we asked for means the
             # stdout stream is desynced (e.g. a prior timed-out request's
