@@ -220,6 +220,70 @@ def test_exit_waits_while_the_entry_cancel_is_unconfirmed_and_keeps_the_stop(tmp
     assert [o.state for o in h.orders("STOP")] == ["new"]      # the stop still rests
 
 
+def test_exit_keeps_waiting_while_the_entry_cancel_is_pending_across_passes(tmp_path, monkeypatch):
+    # The first pass's entry cancel is acknowledged (`pending_cancel`) but unfinished; a later pass must not
+    # treat the not-working BUY as gone, take the stop down and sell while the BUY can still fill.
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+    h.manage()
+    h.gateway.cancel_settles_immediately = False
+    assert h.exit() == {"exit": "WAITING_FOR_ENTRY_CANCEL", "entry_state": "pending_cancel"}
+    h.gateway.cancel_settles_immediately = True                # later cancels (e.g. the stop's) settle at once
+    for _ in range(2):
+        (managed,) = h.manage()["results"]
+        assert managed["exit"] == "WAITING_FOR_ENTRY_CANCEL"
+        assert h.orders("MARKET") == []
+        assert [o.state for o in h.orders("STOP")] == ["new"]  # the stop still rests
+    h.gateway.settle_pending_cancel(parent.broker_order_id)
+    (managed,) = h.manage()["results"]
+    assert managed["exit"] == "WORKING"
+    (sell,) = h.orders("MARKET")
+    assert sell.quantity == 1
+
+
+def test_coverage_gap_waits_for_a_pending_entry_cancel_before_the_corrective_sell(tmp_path, monkeypatch):
+    # A partly filled parent BUY in `pending_cancel` may still buy more shares; a corrective SELL placed now
+    # would leave those uncovered with the once-per-incident attempt already spent.
+    h = Harness(tmp_path, monkeypatch, one_share=False, policy="HELD_UNTIL_COMPLETE")
+    seed_intent(h.conn)
+    h.submit()
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+    h.gateway.cancel_settles_immediately = False
+    for _ in range(2):
+        (result,) = h.manage()["results"]
+        assert result["status"] == manager.STATUS_COVERAGE_GAP and result["uncovered"] == 1
+        assert result["parent_after_cancel"] == "pending_cancel"
+        assert result["waiting_for_entry_cancel"] == parent.broker_order_id
+        assert h.orders("MARKET") == []                        # no SELL while the BUY can still fill
+    h.gateway.settle_pending_cancel(parent.broker_order_id)
+    (result,) = h.manage()["results"]
+    assert "waiting_for_entry_cancel" not in result
+    (corrective,) = h.orders("MARKET")                         # only once the BUY is confirmed cancelled
+    assert corrective.side == "SELL" and corrective.quantity == 1
+
+
+def test_coverage_gap_waits_while_the_entry_cancel_is_refused(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, one_share=False, policy="HELD_UNTIL_COMPLETE")
+    seed_intent(h.conn)
+    h.submit()
+    h.gateway.fill_attached(h.parent().broker_order_id, quantity=1, price="50.00")
+    h.clock.now = IN_SESSION
+    h.gateway.inject_fault("cancel", "reject")
+    (result,) = h.manage()["results"]
+    assert result["parent_after_cancel"] == "partially_filled"
+    assert h.orders("MARKET") == []
+    (result,) = h.manage()["results"]                          # the next cancel goes through
+    assert h.parent().state == "canceled"
+    (corrective,) = h.orders("MARKET")
+    assert corrective.quantity == 1
+
+
 # ---- fill times -------------------------------------------------------------------------------------
 
 

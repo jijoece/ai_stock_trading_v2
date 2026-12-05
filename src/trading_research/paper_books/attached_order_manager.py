@@ -978,8 +978,9 @@ def _advance_exit(conn, lease, runtime, view: EntryView, *, fingerprint, config,
     if exit_event["new_state"] == eb.STATE_PREVIEWED:
         # Exit requested, SELL not yet submitted. A partly filled entry whose BUY still works could buy more
         # shares after its stop is taken down, so the BUY is cancelled and confirmed first, while the stop still
-        # rests; the exit waits until the broker confirms it.
-        if view.tree["broker_state"] in _WORKING:
+        # rests; the exit waits until the broker confirms it. A BUY already in `pending_cancel` (from an earlier
+        # pass) can still fill, so it holds the exit back too until the broker shows it terminal.
+        if view.tree["broker_state"] in _LIVE:
             observed = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=view.tree,
                                            fingerprint=fingerprint)
             if observed["broker_state"] not in _TERMINAL:
@@ -1241,9 +1242,22 @@ def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, n
             cancelled = _cancel_and_confirm(conn, lease, runtime, book_id=book_id, order=view.tree,
                                             fingerprint=fingerprint)
             details["parent_after_cancel"] = cancelled["broker_state"]
+            if cancelled["broker_state"] in _TERMINAL:
+                # The BUY can no longer fill; re-read so the SELL is sized to what the parent bought before it ended.
+                view = _view(conn, runtime, book_id=book_id, plan=plan)
+                held = min(view.held, _broker_position(runtime, book_id, plan.intent["symbol"]))
+                uncovered = held - view.covered
+                details.update(filled=view.filled, held=held, covered=view.covered, uncovered=uncovered)
         _critical(conn, config=config, book_id=book_id, intent=plan.intent, scope=plan.client_order_id,
                   fingerprint=fingerprint, status=STATUS_COVERAGE_GAP, details=details, now=now, lease=lease)
-        if _in_regular_session(now):
+        if view.tree["broker_state"] not in _TERMINAL:
+            # A parent BUY still `pending_cancel` (or whose cancel was refused) may yet buy more shares; a
+            # corrective SELL now would leave those unprotected, so the pass waits for the broker to end it.
+            details["waiting_for_entry_cancel"] = view.tree["broker_order_id"]
+            actions.append(f"corrective SELL deferred: entry {view.tree['broker_order_id']} is not yet cancelled")
+        elif uncovered <= 0:
+            actions.append("entry cancel ended; no shares left uncovered")
+        elif _in_regular_session(now):
             actions.extend(_corrective_sell(conn, lease, runtime, plan=plan, uncovered=uncovered, details=details,
                                             fingerprint=fingerprint, config=config, now=now, operator=operator))
         else:
