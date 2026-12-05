@@ -3,19 +3,25 @@ partly filled entry, fill times of orders that ended unfilled, and OTO read-back
 protect the entry. In process against the deterministic gateway; no network or credentials."""
 from __future__ import annotations
 
-from datetime import timedelta
+import dataclasses
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from tests.unit.test_attached_order_manager import (
+    AFTER_CLOSE,
     IN_SESSION,
     ChildError,
     Harness,
     seed_intent,
 )
+from trading_paper_runtime import deterministic_gateway
 from trading_paper_runtime.attached_orders import leg_protects_parent
 from trading_research.paper_books import attached_order_manager as manager
 from trading_research.storage.shadow_alerts_repositories import list_alerts
+
+WEDNESDAY, THURSDAY = date(2027, 3, 3), date(2027, 3, 4)
+WEDNESDAY_OPEN = datetime(2027, 3, 3, 14, 30, tzinfo=timezone.utc)   # 09:30 ET
 
 
 @pytest.fixture
@@ -329,6 +335,96 @@ def test_an_order_that_ended_on_its_submission_date_keeps_its_end_time(tmp_path,
     h.manage()
     rows = [row for row in _fills(h) if row["broker_order_id"] == parent.broker_order_id]
     assert len(rows) == 1 and rows[0]["quantity"] == "1"
+
+
+def _aligned_multi_share(tmp_path, monkeypatch) -> Harness:
+    """A 3-share entry whose broker clock starts at the harness's Wednesday open (session 1 is Thursday)."""
+    monkeypatch.setattr(deterministic_gateway, "_ATTACHED_EPOCH", WEDNESDAY_OPEN)
+    h = Harness(tmp_path, monkeypatch, one_share=False)
+    seed_intent(h.conn)
+    h.submit()
+    assert h.parent().quantity == 3
+    return h
+
+
+def _parent_fills(h):
+    return [row for row in _fills(h) if row["broker_order_id"] == h.parent().broker_order_id]
+
+
+def test_a_cumulative_fill_spanning_two_sessions_is_not_dated_to_the_last_one(tmp_path, monkeypatch):
+    # 1 share Wednesday at $40, 2 Thursday at $50, with no pass in between: Alpaca shows only 3 @ $46.67 filled
+    # Thursday. Recording that would compare Wednesday's execution against Thursday's open in the soak report.
+    h = _aligned_multi_share(tmp_path, monkeypatch)
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="40.00")
+    h.gateway.close_session()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=2, price="50.00")
+    assert parent.state == "filled" and manager._session_of(manager._parse_ts(parent.filled_at)) == THURSDAY
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    h.manage()
+    assert _parent_fills(h) == []
+    statuses = {row["status"] for row in h.conn.execute("SELECT status FROM paper_external_reconciliations")}
+    assert manager.STATUS_FILL_TIME_UNRECOVERABLE in statuses
+    assert h.blocked()
+
+
+def _two_session_validity(h, monkeypatch) -> None:
+    """Keep the entry working through Thursday so an after-close Wednesday pass does not cancel it."""
+    controls = h.strategy.research_controls[manager.STRATEGY_ID]
+    monkeypatch.setitem(h.strategy.research_controls, manager.STRATEGY_ID,
+                        dataclasses.replace(controls, signal_validity_sessions=2))
+
+
+def test_increments_observed_once_per_session_are_each_dated_to_their_own_session(tmp_path, monkeypatch):
+    h = _aligned_multi_share(tmp_path, monkeypatch)
+    _two_session_validity(h, monkeypatch)
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="40.00")
+    h.clock.now = AFTER_CLOSE                                  # Wednesday's last pass records the first share
+    h.manage()
+    assert parent.state == "partially_filled"
+    h.gateway.close_session()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=2, price="50.00")
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    h.manage()
+    rows = _parent_fills(h)
+    prices = h.conn.execute("SELECT quantity, price FROM paper_external_broker_fills WHERE broker_order_id = ?"
+                            " ORDER BY rowid", (parent.broker_order_id,)).fetchall()
+    assert [(row["quantity"], row["price"]) for row in prices] == [("1", "40.000000"), ("2", "50.000000")]
+    sessions = [manager._session_of(manager._parse_ts(row["filled_at"])) for row in rows]
+    assert sessions == [WEDNESDAY, THURSDAY]
+    statuses = {row["status"] for row in h.conn.execute("SELECT status FROM paper_external_reconciliations")}
+    assert manager.STATUS_FILL_TIME_UNRECOVERABLE not in statuses
+
+
+def test_an_increment_after_a_mid_session_pass_cannot_be_dated_and_fails_closed(tmp_path, monkeypatch):
+    # A pass at Wednesday 10:00 does not rule out more Wednesday executions that afternoon, so a cumulative
+    # increment first seen Thursday may span both sessions and is not recorded with a guessed date.
+    h = _aligned_multi_share(tmp_path, monkeypatch)
+    _two_session_validity(h, monkeypatch)
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="40.00")
+    h.clock.now = IN_SESSION
+    h.manage()
+    h.gateway.close_session()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=2, price="50.00")
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    h.manage()
+    assert [row["quantity"] for row in _parent_fills(h)] == ["1"]
+    statuses = {row["status"] for row in h.conn.execute("SELECT status FROM paper_external_reconciliations")}
+    assert manager.STATUS_FILL_TIME_UNRECOVERABLE in statuses
+
+
+def test_a_multi_share_fill_within_the_submission_session_is_recorded(tmp_path, monkeypatch):
+    h = _aligned_multi_share(tmp_path, monkeypatch)
+    parent = h.parent()
+    h.gateway.fill_attached(parent.broker_order_id, quantity=1, price="40.00")
+    h.gateway.fill_attached(parent.broker_order_id, quantity=2, price="50.00")
+    h.clock.now = AFTER_CLOSE
+    h.manage()
+    (row,) = _parent_fills(h)
+    assert row["quantity"] == "3"
+    assert manager._session_of(manager._parse_ts(row["filled_at"])) == WEDNESDAY
 
 
 # ---- OTO read-back must show a protecting leg ------------------------------------------------------

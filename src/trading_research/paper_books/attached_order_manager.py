@@ -1614,6 +1614,31 @@ def _fill_time(order: dict) -> datetime | None:
     return None
 
 
+def _first_session_from(moment: datetime) -> date:
+    """The first regular session in which an execution at or after `moment` could happen."""
+    day = _session_of(moment)
+    if is_trading_day(day) and moment < regular_session_close(day):
+        return day
+    return next_trading_session(day)
+
+
+def _increment_in_one_session(order: dict, rows: list, *, delta: Decimal, filled_at: datetime) -> bool:
+    """Whether every execution in an unrecorded increment fell in `filled_at`'s session.
+
+    Alpaca reports one cumulative quantity and average price per order, so an increment that spans sessions
+    cannot be split back into its executions. Its executions happened after the order was submitted, or after
+    the pass that recorded the previous increment (which saw the cumulative quantity without them); when the
+    first session that could follow that point is `filled_at`'s, they all fell in it. A single share is one
+    execution."""
+    if delta == 1:
+        return True
+    if rows:
+        since = max(_parse_ts(row["created_at"]) for row in rows)
+    else:
+        since = _parse_ts(order["submitted_at"])
+    return _first_session_from(since) == _session_of(filled_at)
+
+
 def record_broker_fills(
     conn, lease, *, view: EntryView, fingerprint: str, now: datetime, unrecoverable: list[dict] | None = None,
 ) -> list[dict]:
@@ -1625,8 +1650,8 @@ def record_broker_fills(
     order id and its cumulative quantity). This is the evidence the D19 soak
     report reads; the local simulated ledger is not changed here.
 
-    Fill times come from `_fill_time`. An increment whose execution time the broker no longer shows is not
-    recorded with a guessed time (the soak report would date it to the wrong session): it is appended to
+    Fill times come from `_fill_time`. An increment whose execution time the broker no longer shows, or whose
+    executions may span more than one session (`_increment_in_one_session`), is not recorded with a guessed time (the soak report would date it to the wrong session): it is appended to
     `unrecoverable` for the caller to record as a critical reconciliation, and the pass goes on."""
     plan = view.plan
     book_id = plan.intent["book_id"]
@@ -1639,7 +1664,8 @@ def record_broker_fills(
         if cumulative <= 0 or order["average_fill_price"] is None:
             continue
         rows = conn.execute(
-            "SELECT quantity, price FROM paper_external_broker_fills WHERE book_id = ? AND broker_order_id = ?",
+            "SELECT quantity, price, created_at FROM paper_external_broker_fills"
+            " WHERE book_id = ? AND broker_order_id = ?",
             (book_id, broker_order_id),
         ).fetchall()
         prior_quantity = sum((Decimal(row["quantity"]) for row in rows), Decimal("0"))
@@ -1652,7 +1678,11 @@ def record_broker_fills(
             raise eb.ExternalPaperError("FILL_PRICE_INVALID", "cumulative broker fill notional did not advance")
         try:
             filled_at = _fill_time(order)
-        except (ValueError, eb.ExternalPaperError):
+            # An increment whose executions may span sessions cannot be dated to one; recording it at the last
+            # execution's session would compare earlier executions against the wrong open in the soak report.
+            if filled_at is not None and not _increment_in_one_session(order, rows, delta=delta, filled_at=filled_at):
+                filled_at = None
+        except (ValueError, eb.ExternalPaperError, MarketCalendarError):
             filled_at = None
         if filled_at is None:
             if unrecoverable is not None:
