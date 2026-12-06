@@ -61,6 +61,20 @@ def test_a_signal_exit_decision_cancels_the_stop_and_sells_at_the_broker(h):
     assert _exits(h) == [], "nothing held: no further exit"
 
 
+@pytest.mark.parametrize("decision, reason", [
+    ("SIGNAL_EXIT_PENDING", "SIGNAL_EXIT"), ("TIME_STOP_PENDING", "TIME_STOP"),
+])
+def test_a_pending_decision_sells_at_the_next_open_as_the_backtest_does(h, decision, reason):
+    # The lifecycle records these on the close before the backtest's exit session; acting on them then puts the
+    # broker exit at the same open, not a session later.
+    _filled(h)
+    _decide(h, decision, AFTER_CLOSE)
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    (result,) = _exits(h)
+    assert (result["exit_reason"], result["exit"]) == (reason, "WORKING")
+    assert len(h.orders("MARKET")) == 1
+
+
 def test_each_decision_starts_at_most_one_attempt(h):
     _filled(h)
     _decide(h, "EXIT_MAX_HOLDING_PERIOD", AFTER_CLOSE)

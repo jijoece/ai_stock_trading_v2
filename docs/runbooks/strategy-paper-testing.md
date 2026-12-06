@@ -465,8 +465,12 @@ How the local book follows the broker once the section is enabled:
   lifecycle run can no longer be, so it expires and its cash is released.
 - **Exits.** The broker's GTC stop owns the stop exit; the lifecycle records the stop
   decision and sells nothing. A signal exit, the 5-session time stop or a manual exit
-  request is recorded as an exit decision; the `exits` pass turns the newest one since the
-  entry's fill into one A4 option 2 exit (cancel the stop, confirm, sell, confirm). Each
+  request is recorded as an exit decision. The backtest sells a signal exit or time stop at
+  the open after the close that decided it, so that close records `SIGNAL_EXIT_PENDING` or
+  `TIME_STOP_PENDING`, and the next session's `exits` pass sells at that open. The pass
+  turns the newest such decision since the entry's fill into one A4 option 2 exit (cancel
+  the stop, confirm, sell, confirm); a later `EXIT_SIGNAL` or `EXIT_MAX_HOLDING_PERIOD`
+  still counts if a pass was missed. Each
   decision starts at most one attempt: a failed exit (stop re-placed, critical alert) is
   retried only by the next session's decision.
 - **Manual flow.** `external-paper-preview` and `external-paper-submit` refuse this book

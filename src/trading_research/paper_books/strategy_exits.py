@@ -60,6 +60,9 @@ class StrategyExitReplay:
     exit: StrategyExit | None
     # True when the position is still held and its signal exit sells at the next session's open.
     signal_exit_pending: bool = False
+    # True when the position is still held and has been held the maximum number of sessions: the time stop sells
+    # it at the next session's open (unless that session reaches the stop first or a signal exit is pending).
+    time_stop_due: bool = False
 
 
 def replay_strategy_exit(
@@ -101,4 +104,4 @@ def replay_strategy_exit(
         while not is_trading_day(session):
             session += timedelta(days=1)
         held += 1
-    return StrategyExitReplay(None, signal_exit_pending=pending)
+    return StrategyExitReplay(None, signal_exit_pending=pending, time_stop_due=held >= maximum_holding_sessions)

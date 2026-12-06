@@ -83,6 +83,17 @@ def _decisions(paper: _Paper) -> list[str]:
     return [d["decision"] for d in pb_repo.list_exit_decisions(paper.conn, BOOK, SYMBOL)]
 
 
+def _actionable(paper: _Paper) -> tuple[str, str] | None:
+    """The decision the exit pass would act on now, and the A4 exit reason it becomes."""
+    intent = _pending_entry(paper)
+    _held, first_fill = manager._ledger_held(paper.conn, BOOK, intent["paper_order_intent_id"])
+    assert first_fill is not None
+    decision = manager._latest_exit_decision(paper.conn, book_id=BOOK, symbol=SYMBOL, since=first_fill)
+    if decision is None:
+        return None
+    return decision["decision"], manager._EXIT_REASON_FOR_DECISION[decision["decision"]]
+
+
 def _assert_nothing_sold(paper: _Paper) -> None:
     assert paper.fills("SELL") == []
     assert [o for o in pb_repo.list_order_intents(paper.conn, BOOK) if o["side"] == "SELL"] == []
@@ -142,16 +153,15 @@ def test_a_signal_exit_is_recorded_for_the_exit_pass_and_not_sold_locally(tmp_pa
     paper = _Paper(tmp_path, _signal(setup, exit_level=level), _Path(path))
     _start_attached(paper)
     _broker_entry_fill(paper)
-    for index in range(1, exit_index + 1):
+    # The backtest sells at session `exit_index`'s open, so the close before it must already be actionable.
+    for index in range(1, exit_index):
         assert paper.cycle(index)["lifecycle"]["failure_reasons"] == []
+    assert _decisions(paper)[-1] == "SIGNAL_EXIT_PENDING"
+    assert _actionable(paper) == ("SIGNAL_EXIT_PENDING", "SIGNAL_EXIT")
+    paper.cycle(exit_index)  # a missed exit pass: the after-the-fact decision is still actionable
     assert _decisions(paper)[-1] == "EXIT_SIGNAL"
+    assert _actionable(paper) == ("EXIT_SIGNAL", "SIGNAL_EXIT")
     _assert_nothing_sold(paper)
-    # The exit pass picks it up: the newest such decision after the entry's broker fill.
-    intent = _pending_entry(paper)
-    _held, first_fill = manager._ledger_held(paper.conn, BOOK, intent["paper_order_intent_id"])
-    assert first_fill is not None
-    decision = manager._latest_exit_decision(paper.conn, book_id=BOOK, symbol=SYMBOL, since=first_fill)
-    assert decision is not None and decision["decision"] == "EXIT_SIGNAL"
 
 
 def test_a_time_stop_is_recorded_for_the_exit_pass(tmp_path):
@@ -159,8 +169,11 @@ def test_a_time_stop_is_recorded_for_the_exit_pass(tmp_path):
     paper = _Paper(tmp_path, _signal(setup, exit_level=level), _Path(path))
     _start_attached(paper)
     _broker_entry_fill(paper)
-    for index in range(1, exit_index + 1):
+    for index in range(1, exit_index):
         paper.cycle(index)
+    assert _decisions(paper)[-1] == "TIME_STOP_PENDING"
+    assert _actionable(paper) == ("TIME_STOP_PENDING", "TIME_STOP")
+    paper.cycle(exit_index)
     assert _decisions(paper)[-1] == "EXIT_MAX_HOLDING_PERIOD"
     _assert_nothing_sold(paper)
     assert Decimal(pb_repo.load_position(paper.conn, BOOK, SYMBOL)["quantity"]) == 1  # type: ignore[index]

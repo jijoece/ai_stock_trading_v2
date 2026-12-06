@@ -1216,10 +1216,14 @@ def request_attached_exit(
                              operator=operator)
 
 
-# Lifecycle exit decisions the exit pass acts on, and the A4 exit reason each becomes. A stop decision is not here:
-# the broker-held GTC stop owns that exit.
+# Lifecycle exit decisions the exit pass acts on, and the A4 exit reason each becomes. The backtest sells a signal
+# exit or a time stop at the open after the close that decided it, so the pass acts on the *pending* decision that
+# close records; the after-the-fact EXIT_SIGNAL / EXIT_MAX_HOLDING_PERIOD (recorded a session later) still count, in
+# case a pass was missed. A stop decision is not here: the broker-held GTC stop owns that exit.
 _EXIT_REASON_FOR_DECISION = {
-    "EXIT_SIGNAL": "SIGNAL_EXIT", "EXIT_MAX_HOLDING_PERIOD": "TIME_STOP", "EXIT_MANUAL_REQUEST": "OPERATOR_EXIT",
+    "SIGNAL_EXIT_PENDING": "SIGNAL_EXIT", "EXIT_SIGNAL": "SIGNAL_EXIT",
+    "TIME_STOP_PENDING": "TIME_STOP", "EXIT_MAX_HOLDING_PERIOD": "TIME_STOP",
+    "EXIT_MANUAL_REQUEST": "OPERATOR_EXIT",
 }
 
 

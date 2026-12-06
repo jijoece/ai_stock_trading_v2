@@ -63,6 +63,7 @@ from .exit_policy import (
     DECISION_EXIT_STOP_LOSS,
     DECISION_HOLD,
     DECISION_SIGNAL_EXIT_PENDING,
+    DECISION_TIME_STOP_PENDING,
     EXIT_DECISIONS,
     EXIT_POLICY_VERSION,
     PaperExitDecision,
@@ -444,6 +445,15 @@ def _strategy_exit_decision(
                 "unless that session reaches the stop first",
             ),
         ), None
+    if decision.decision == DECISION_HOLD and replay.time_stop_due:
+        return replace(
+            decision, decision=DECISION_TIME_STOP_PENDING,
+            reasons=(
+                strategy_exits.REASON_MAXIMUM_HOLDING,
+                f"held {link.expected_holding_period} sessions on this close; the time stop sells at the next "
+                "session's open unless that session reaches the stop first",
+            ),
+        ), None
     return decision, None
 
 
@@ -605,7 +615,8 @@ def _evaluate_exits(
 
         if decision.decision not in EXIT_DECISIONS:
             outcome = (
-                EXIT_OUTCOME_NO_ACTION if decision.decision in (DECISION_HOLD, DECISION_SIGNAL_EXIT_PENDING)
+                EXIT_OUTCOME_NO_ACTION
+                if decision.decision in (DECISION_HOLD, DECISION_SIGNAL_EXIT_PENDING, DECISION_TIME_STOP_PENDING)
                 else EXIT_OUTCOME_SKIPPED
             )
             _save_symbol_result(
