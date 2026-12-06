@@ -72,6 +72,12 @@ KNOWN_RISK_DECISIONS = (
 )
 APPROVED_RISK_DECISIONS = (RISK_APPROVED, RISK_APPROVED_REDUCED)
 
+# `simulation_rule_version` of a local fill applied from a broker fill of a volatile_swing attached order
+# (`attached_order_manager._apply_fill_to_ledger`). Such fills are keyed to the entry's BUY intent whatever their
+# side: the entry may fill fewer shares than the intent (one share per entry), and its stop, exit and corrective
+# SELLs have no intent of their own.
+ATTACHED_LEDGER_FILL_RULE_VERSION = "volatile-swing-attached-ledger-v1"
+
 ORDER_SIDE_BUY = "BUY"
 ORDER_SIDE_SELL = "SELL"
 KNOWN_ORDER_SIDES = (ORDER_SIDE_BUY, ORDER_SIDE_SELL)

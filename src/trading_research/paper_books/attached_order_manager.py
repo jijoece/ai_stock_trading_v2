@@ -92,12 +92,12 @@ from ..storage.strategy_bridge_repositories import get_strategy_link
 from ..strategies.config import ACTIVATION_STAGES, StrategyConfig
 from . import cash_ledger, positions, safety_pause
 from . import external_broker as eb
-from .config import PaperBooksConfiguration
-from .models import APPROVED_RISK_DECISIONS, BOOK_STATUS_ACTIVE
+from .config import ATTACHED_ORDERS_STRATEGY_ID, PaperBooksConfiguration
+from .models import APPROVED_RISK_DECISIONS, ATTACHED_LEDGER_FILL_RULE_VERSION, BOOK_STATUS_ACTIVE
 from .recurring_scheduler import current_activation_state
 
 ATTACHED_POLICY_VERSION = "volatile-swing-attached-alpaca-paper-v1"
-STRATEGY_ID = "volatile_swing"
+STRATEGY_ID = ATTACHED_ORDERS_STRATEGY_ID  # "volatile_swing"
 MINIMUM_STAGE = "STAGE_6_SUPERVISED_ALPACA_PAPER"
 EVIDENCE_SCHEMA = "volatile-swing-overnight-gtc-evidence.v1"
 MARKET_TZ = ZoneInfo("America/New_York")
@@ -1168,9 +1168,14 @@ def request_attached_exit(
     conn: sqlite3.Connection, *, book_id: str, paper_order_intent_id: str, exit_reason: str,
     runtime: AttachedOrderRuntime, config: PaperBooksConfiguration, strategy_config: StrategyConfig,
     repo_root: Path, operator: str, clock: Callable[[], datetime] | None = None,
+    exit_decision_id: str | None = None,
 ) -> dict:
     """Start (or continue) the exit of one entry's position. Allowed under
-    the kill switch and the loss/drawdown pauses: exits reduce risk."""
+    the kill switch and the loss/drawdown pauses: exits reduce risk.
+
+    `exit_decision_id` (from `run_attached_exits`) is recorded in the new
+    attempt's event reason, so each lifecycle exit decision starts at most
+    one attempt."""
     if exit_reason not in EXIT_REASONS:
         raise eb.ExternalPaperError("EXIT_REASON_INVALID", f"exit_reason must be one of {EXIT_REASONS}")
     now = eb._now(clock)
@@ -1200,11 +1205,113 @@ def request_attached_exit(
                 event = eb._append_event(
                     conn, intent=_event_intent(plan.intent, quantity=view.held, price="MARKET", config=config),
                     client_order_id=client_order_id, payload_hash=payload_hash, account_fingerprint=fingerprint,
-                    new_state=eb.STATE_PREVIEWED, operator=operator, reason=exit_reason, now=now, commit=False,
+                    new_state=eb.STATE_PREVIEWED, operator=operator, now=now, commit=False,
+                    reason=exit_reason if exit_decision_id is None else _decision_reason(exit_reason, exit_decision_id),
                 )
             view.exit_orders.append((client_order_id, None, event))
         return _advance_exit(conn, lease, runtime, view, fingerprint=fingerprint, config=config, now=now,
                              operator=operator)
+
+
+# Lifecycle exit decisions the exit pass acts on, and the A4 exit reason each becomes. A stop decision is not here:
+# the broker-held GTC stop owns that exit.
+_EXIT_REASON_FOR_DECISION = {
+    "EXIT_SIGNAL": "SIGNAL_EXIT", "EXIT_MAX_HOLDING_PERIOD": "TIME_STOP", "EXIT_MANUAL_REQUEST": "OPERATOR_EXIT",
+}
+
+
+def _decision_reason(exit_reason: str, exit_decision_id: str) -> str:
+    return f"{exit_reason}; exit_decision={exit_decision_id}"
+
+
+def _ledger_held(conn, book_id: str, intent_id: str) -> tuple[Decimal, str | None]:
+    """Shares the local ledger holds for one entry (its BUY fills less every SELL keyed to it), and when its
+    first BUY filled."""
+    row = conn.execute(
+        "SELECT side, fill_quantity, fill_timestamp FROM paper_book_fills WHERE book_id = ? AND "
+        "paper_order_intent_id = ?", (book_id, intent_id),
+    ).fetchall()
+    held = sum((Decimal(r["fill_quantity"]) * (1 if r["side"] == "BUY" else -1) for r in row), Decimal("0"))
+    buys = [r["fill_timestamp"] for r in row if r["side"] == "BUY"]
+    return held, (min(buys, key=_parse_ts) if buys else None)
+
+
+def _latest_exit_decision(conn, *, book_id: str, symbol: str, since: str) -> dict | None:
+    """The newest lifecycle exit decision for `symbol` made at or after the entry's first fill."""
+    rows = conn.execute(
+        "SELECT exit_decision_id, decision, as_of FROM paper_book_exit_decisions WHERE book_id = ? AND symbol = ?"
+        f" AND decision IN ({', '.join('?' for _ in _EXIT_REASON_FOR_DECISION)})",
+        (book_id, symbol, *_EXIT_REASON_FOR_DECISION),
+    ).fetchall()
+    eligible = [dict(r) for r in rows if _parse_ts(r["as_of"]) >= _parse_ts(since)]
+    if not eligible:
+        return None
+    return max(eligible, key=lambda r: (_parse_ts(r["as_of"]), r["exit_decision_id"]))
+
+
+def _decision_attempted(conn, *, book_id: str, intent_id: str, reason: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM paper_external_order_events WHERE book_id = ? AND paper_order_intent_id = ? "
+        "AND client_order_id LIKE ? AND reason = ? LIMIT 1",
+        (book_id, intent_id, f"vsa-{book_id.lower()}-x-%", reason),
+    ).fetchone() is not None
+
+
+def run_attached_exits(
+    conn: sqlite3.Connection, *, book_id: str, runtime: AttachedOrderRuntime, config: PaperBooksConfiguration,
+    strategy_config: StrategyConfig, repo_root: Path, operator: str, clock: Callable[[], datetime] | None = None,
+) -> dict:
+    """The exit pass (D17: during the session after the lifecycle's close run). For every tracked entry the
+    local ledger still holds, the newest lifecycle exit decision since its fill (signal exit, time stop or a
+    manual request; never a stop, which the broker's stop owns) starts one A4 option 2 exit through
+    `request_attached_exit`. Each decision starts at most one attempt: a failed exit (stop re-placed, critical
+    alert) is retried only by a later decision. An exit already in progress is left to the management pass.
+    Regular session only, so a stop is never taken down while no SELL can fill. Runs under the kill switch and
+    the loss/drawdown pauses (exits reduce risk). A fault on one entry is reported and the pass goes on."""
+    now = eb._now(clock)
+    operator = eb._bounded(operator, "operator", 128)
+    gate = _require_gate(conn, config=config, strategy_config=strategy_config, book_id=book_id, repo_root=repo_root)
+    if not _in_regular_session(now):
+        raise eb.ExternalPaperError("OUTSIDE_REGULAR_SESSION", "the exit pass runs during the regular session only")
+    fingerprint = _fingerprint(runtime, conn, book_id, gate)
+    results = []
+    for entry_client_id, intent_id in _tracked_entries(conn, book_id):
+        intent = repo.load_order_intent(conn, book_id, intent_id)
+        if intent is None:
+            continue
+        held, first_fill = _ledger_held(conn, book_id, intent_id)
+        if held <= 0 or first_fill is None:
+            continue
+        decision = _latest_exit_decision(conn, book_id=book_id, symbol=intent["symbol"], since=first_fill)
+        if decision is None:
+            continue
+        exit_reason = _EXIT_REASON_FOR_DECISION[decision["decision"]]
+        item = {"paper_order_intent_id": intent_id, "symbol": intent["symbol"],
+                "exit_decision_id": decision["exit_decision_id"], "exit_reason": exit_reason}
+        if _decision_attempted(conn, book_id=book_id, intent_id=intent_id,
+                               reason=_decision_reason(exit_reason, decision["exit_decision_id"])):
+            results.append({**item, "exit": "ALREADY_ATTEMPTED"})
+            continue
+        try:
+            outcome = request_attached_exit(
+                conn, book_id=book_id, paper_order_intent_id=intent_id, exit_reason=exit_reason, runtime=runtime,
+                config=config, strategy_config=strategy_config, repo_root=repo_root, operator=operator, clock=clock,
+                exit_decision_id=decision["exit_decision_id"],
+            )
+        except Exception as exc:
+            code = str(getattr(exc, "code", type(exc).__name__))
+            if code == "ORDER_LEASE_HELD":
+                results.append({**item, "exit": "SKIPPED_LEASE_HELD"})
+                continue
+            # The exit may have stopped part way (the stop taken down, no SELL yet): the management pass resumes an
+            # exit in progress, and new entries halt until reconciliation passes.
+            _critical(conn, config=config, book_id=book_id, intent=intent, scope=entry_client_id,
+                      fingerprint=fingerprint, status=STATUS_MANAGER_FAULT,
+                      details={"error_code": code, "message": str(exc)[:300], "pass": "exit"}, now=now)
+            results.append({**item, "exit": STATUS_MANAGER_FAULT, "error_code": code})
+            continue
+        results.append({**item, **outcome})
+    return {"book_id": book_id, "results": results}
 
 
 def _manage_one(conn, lease, runtime, *, plan: EntryPlan, fingerprint, config, now, operator) -> dict:
@@ -1761,9 +1868,6 @@ def record_broker_fills(
     return recorded
 
 
-LEDGER_FILL_RULE_VERSION = "volatile-swing-attached-ledger-v1"
-
-
 def local_fill_id(external_fill_id: str) -> str:
     return f"external:{external_fill_id}"
 
@@ -1788,7 +1892,7 @@ def _apply_fill_to_ledger(conn, *, plan: EntryPlan, order: dict, record: dict) -
         "book_id": book_id, "fill_id": fill_id, "paper_order_intent_id": intent_id, "symbol": record["symbol"],
         "side": record["side"], "simulated_market_price": price, "limit_price": Decimal(str(reference)),
         "fill_quantity": quantity, "fill_price": price, "fees_usd": Decimal("0"), "slippage_usd": Decimal("0"),
-        "fill_timestamp": filled_at, "simulation_rule_version": LEDGER_FILL_RULE_VERSION,
+        "fill_timestamp": filled_at, "simulation_rule_version": ATTACHED_LEDGER_FILL_RULE_VERSION,
     }, commit=False)
     if record["side"] == "BUY":
         positions.apply_buy_fill(conn, book_id, record["symbol"], fill_id, quantity, price, filled_at, commit=False)

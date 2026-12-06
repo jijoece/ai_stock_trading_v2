@@ -210,6 +210,32 @@ def _process_pending_orders(
                 paper_order_intent_id=intent.paper_order_intent_id, clock=clock,
             )
             continue
+        if cfg.uses_attached_orders(book_id):
+            # The attached-order manager submits entries as OTO GTC orders, only between the signal close and
+            # the next session's open. An intent it has not taken by the next lifecycle run can no longer be
+            # submitted, so it is expired here (releasing its reservation); one it has taken is its own.
+            claim = repo.load_execution_namespace_claim(conn, book_id, intent.paper_order_intent_id)
+            if (claim is not None and claim["execution_namespace"] == repo.EXECUTION_NAMESPACE_EXTERNAL) \
+                    or repo.has_external_execution_evidence(conn, book_id, intent.paper_order_intent_id):
+                reasons = ("ATTACHED_ENTRY_AT_BROKER; the attached-order manager owns this entry",)
+            elif market_days_held(intent.created_at.date(), as_of.date()) >= 1:
+                execution.expire_pending_intent(conn, intent, clock())
+                expired += 1
+                _save_symbol_result(
+                    conn, lifecycle_run_id=lifecycle_run_id, book_id=book_id, symbol=intent.symbol,
+                    stage=STAGE_PENDING_ORDER, outcome=PENDING_OUTCOME_EXPIRED,
+                    reasons=("ATTACHED_ENTRY_WINDOW_PASSED; not submitted before the entry session's open",),
+                    paper_order_intent_id=intent.paper_order_intent_id, clock=clock,
+                )
+                continue
+            else:
+                reasons = ("AWAITING_ATTACHED_ENTRY_SUBMISSION; lifecycle made no broker mutation",)
+            _save_symbol_result(
+                conn, lifecycle_run_id=lifecycle_run_id, book_id=book_id, symbol=intent.symbol,
+                stage=STAGE_PENDING_ORDER, outcome=PENDING_OUTCOME_STILL_PENDING, reasons=reasons,
+                paper_order_intent_id=intent.paper_order_intent_id, clock=clock,
+            )
+            continue
         if cfg.external_broker.enabled and book_id in cfg.external_broker.enabled_book_ids:
             repo.enqueue_external_submission(
                 conn,
@@ -585,6 +611,29 @@ def _evaluate_exits(
             _save_symbol_result(
                 conn, lifecycle_run_id=lifecycle_run_id, book_id=book_id, symbol=symbol, stage=STAGE_EXIT,
                 outcome=outcome, reasons=decision.reasons, exit_decision_id=exit_decision_id, clock=clock,
+            )
+            continue
+
+        if cfg.uses_attached_orders(book_id):
+            # The broker holds the position and its GTC stop; nothing here sells. A stop exit is the broker
+            # stop's own, and its fill reaches this ledger through the order manager. Any other exit decision is
+            # left for the manager's exit pass (cancel the stop, sell, confirm), which reads this decision.
+            if not backtest_matched:
+                outcome, reasons = EXIT_OUTCOME_SKIPPED, (
+                    "ATTACHED_BOOK_UNMANAGED_POSITION; not opened by one volatile_swing signal, the operator "
+                    "resolves it",
+                )
+            elif decision.decision == DECISION_EXIT_STOP_LOSS:
+                outcome, reasons = EXIT_OUTCOME_NO_ACTION, (
+                    "BROKER_HELD_STOP; the resting GTC stop at the broker owns this exit", *decision.reasons,
+                )
+            else:
+                outcome, reasons = EXIT_OUTCOME_NO_ACTION, (
+                    "AWAITING_ATTACHED_EXIT; the order manager's exit pass sells at the broker", *decision.reasons,
+                )
+            _save_symbol_result(
+                conn, lifecycle_run_id=lifecycle_run_id, book_id=book_id, symbol=symbol, stage=STAGE_EXIT,
+                outcome=outcome, reasons=reasons, exit_decision_id=exit_decision_id, clock=clock,
             )
             continue
 
