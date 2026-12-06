@@ -238,6 +238,53 @@ def test_flatten_waits_for_a_pending_parent_cancel_and_sells_what_it_bought(h):
     assert state["status"] == "FLATTEN_SELL_WORKING"
 
 
+def test_flatten_does_not_resell_a_share_the_stop_sold_during_its_cancel(h, monkeypatch):
+    # The stop fills while its cancel is processed: the share is gone, so no SELL may follow (at a broker that
+    # does not check the position, a second SELL would open a short).
+    placed_and_filled_overnight(h)
+    h.clock.now = NEXT_IN_SESSION
+    stop_id = leg(h).broker_order_id
+    real_cancel = h.gateway.cancel_attached_order
+
+    def stop_fills_first(broker_order_id):
+        if broker_order_id == stop_id:
+            h.gateway.trigger_stop(stop_id, price="20.00")
+        return real_cancel(broker_order_id)
+
+    monkeypatch.setattr(h.gateway, "cancel_attached_order", stop_fills_first)
+    state = flatten(h)
+    assert leg(h).state == "filled"
+    assert _markets(h) == []
+    assert h.gateway._position_quantity("VOLA") == 0
+    assert state["status"] == "FLATTENED"
+
+
+def test_a_flatten_sell_that_expired_unfilled_is_replaced_next_session(h):
+    placed_and_filled_overnight(h)
+    h.clock.now = NEXT_IN_SESSION
+    assert flatten(h)["status"] == "FLATTEN_SELL_WORKING"
+    (first,) = _markets(h)
+    h.gateway.close_session()                                     # the DAY SELL expires unfilled
+    assert first.state == "expired" and leg(h).state == "canceled"
+
+    h.clock.now = NEXT_IN_SESSION + timedelta(hours=10)           # Thu evening: no stop, so say so and wait
+    with pytest.raises(check.OvernightCheckError, match="no stop protects it"):
+        flatten(h)
+    assert len(_markets(h)) == 1
+
+    h.clock.now = NEXT_IN_SESSION + timedelta(days=1)             # Fri session: a new attempt, a new id
+    state = flatten(h)
+    assert state["status"] == "FLATTEN_SELL_WORKING"
+    first_again, second = sorted(_markets(h), key=lambda o: o.broker_order_id)
+    assert first_again is first and second.client_order_id != first.client_order_id
+    assert (second.side, second.quantity, second.state) == ("SELL", 1, "new")
+    assert state["flatten_sell_client_order_id"] == second.client_order_id
+    h.gateway.fill_attached(second.broker_order_id, quantity=1, price="50.05")
+    state = flatten(h)
+    assert state["status"] == "FLATTENED" and len(_markets(h)) == 2
+    assert h.gateway._position_quantity("VOLA") == 0
+
+
 class _NoShutdown:
     """The operator entry shuts its runtime down; keep the shared in-process client alive across calls."""
 

@@ -321,29 +321,46 @@ def flatten_overnight_check(
         state.update(status="FLATTENED", flattened_at=now.isoformat(), flatten_actions=["no order at the broker"])
         _write_json(state_path, state)
         return state
-    sell_client_id = f"vsa-{book_id.lower()}-gf-{_hash({'flatten': state['parent_client_order_id']}, 32)}"
+    def sell_client_id(attempt: int) -> str:
+        # Attempt 1 keeps the original id, so a check flattened before attempts were numbered is still found.
+        identity: dict = {"flatten": state["parent_client_order_id"]}
+        if attempt > 1:
+            identity["attempt"] = attempt
+        return f"vsa-{book_id.lower()}-gf-{_hash(identity, 32)}"
 
-    def holdings(tree: dict) -> tuple[int, dict | None, bool]:
-        existing_sell = runtime.get_order_with_legs(book_id, client_order_id=sell_client_id)
+    def holdings(tree: dict) -> tuple[int, list[tuple[str, dict]], bool]:
+        """(quantity to sell, every flatten SELL so far, whether one may still fill). A DAY SELL that ended
+        unfilled is not resubmitted under its own id (the broker would return the ended order); the next
+        attempt has the next id."""
+        sells: list[tuple[str, dict]] = []
+        while True:
+            client_id = sell_client_id(len(sells) + 1)
+            order = runtime.get_order_with_legs(book_id, client_order_id=client_id)
+            if order is None:
+                break
+            sells.append((client_id, order))
         sold = sum(leg["filled_quantity"] for leg in tree["legs"])
-        sold += existing_sell["filled_quantity"] if existing_sell else 0
+        sold += sum(order["filled_quantity"] for _, order in sells)
         held = tree["filled_quantity"] - sold
         broker_position = 0
         for position in runtime.get_external_positions(book_id).get("positions", []):
             if position.get("symbol") == symbol:
                 broker_position += eb._exact_int(position.get("quantity"), "broker position quantity")
-        sell_pending = existing_sell is not None and existing_sell["broker_state"] not in _TERMINAL
-        return max(0, min(held, broker_position)), existing_sell, sell_pending
+        sell_pending = any(order["broker_state"] not in _TERMINAL for _, order in sells)
+        return max(0, min(held, broker_position)), sells, sell_pending
 
-    def refuse_outside_session(to_sell: int, sell_pending: bool) -> None:
+    def refuse_outside_session(to_sell: int, sell_pending: bool, tree: dict) -> None:
         if to_sell > 0 and not sell_pending and not is_market_open(now):
+            protected = any(leg["broker_state"] in _WORKING or leg["broker_state"] == "held" for leg in tree["legs"])
             raise OvernightCheckError(
                 "OUTSIDE_REGULAR_SESSION",
-                "a share is held: flatten during a regular session (the stop stays in place)",
+                "a share is held: flatten during a regular session (the stop stays in place)" if protected else
+                "a share is held and an earlier flatten SELL ended unfilled, so no stop protects it: "
+                "re-run flatten in the next regular session",
             )
 
-    to_sell, existing_sell, sell_pending = holdings(tree)
-    refuse_outside_session(to_sell, sell_pending)
+    to_sell, sells, sell_pending = holdings(tree)
+    refuse_outside_session(to_sell, sell_pending, tree)
     if tree["broker_state"] not in _TERMINAL:
         try:
             runtime.cancel_attached_order(book_id, tree["broker_order_id"], fingerprint)
@@ -361,8 +378,9 @@ def flatten_overnight_check(
                 f"the check entry's cancel is not confirmed ({tree['broker_state']}); the stop stays, re-run flatten",
             )
         # The BUY may have filled before its cancel took effect: size the sale, and the session check, afresh.
-        to_sell, existing_sell, sell_pending = holdings(tree)
-        refuse_outside_session(to_sell, sell_pending)
+        to_sell, sells, sell_pending = holdings(tree)
+        refuse_outside_session(to_sell, sell_pending, tree)
+    stop_cancelled = False
     for leg in tree["legs"]:
         if leg["broker_state"] in _WORKING or leg["broker_state"] in ("held", "pending_cancel"):
             if leg["broker_state"] != "pending_cancel":
@@ -378,21 +396,38 @@ def flatten_overnight_check(
                     "STOP_CANCEL_UNCONFIRMED", "the stop leg cancel is not confirmed yet; re-run flatten",
                 )
             actions.append(f"stop leg {leg['broker_order_id']} {confirmed['broker_state']}")
+            stop_cancelled = True
+    if stop_cancelled:
+        # The stop may have filled while its cancel was processed: size the SELL from what is still held, or the
+        # same share would be sold twice (a short at a broker that does not check the position).
+        tree = runtime.get_order_with_legs(book_id, client_order_id=state["parent_client_order_id"]) or tree
+        to_sell, sells, sell_pending = holdings(tree)
     if to_sell > 0 and not sell_pending:
-        sell_identity = {"flatten": state["parent_client_order_id"], "quantity": to_sell}
+        attempt = len(sells) + 1
+        client_id = sell_client_id(attempt)
+        sell_identity: dict = {"flatten": state["parent_client_order_id"], "quantity": to_sell}
+        if attempt > 1:
+            sell_identity["attempt"] = attempt
         order = runtime.submit_exit_order({
-            "book_id": book_id, "paper_order_intent_id": CHECK_INTENT_ID, "client_order_id": sell_client_id,
+            "book_id": book_id, "paper_order_intent_id": CHECK_INTENT_ID, "client_order_id": client_id,
             "symbol": symbol, "side": "SELL", "quantity": to_sell, "order_type": "MARKET", "limit_price": None,
             "stop_price": None, "time_in_force": "DAY", "asset_type": "equity", "extended_hours": False,
             "payload_hash": _hash(sell_identity, 64), "account_fingerprint": fingerprint,
             "expires_at": (now + timedelta(seconds=300)).isoformat(),
         })
-        actions.append(f"market SELL {to_sell} submitted: {order['broker_state']}")
-        existing_sell = order
-    done = existing_sell is None or existing_sell["broker_state"] == "filled"
-    state.update(status="FLATTENED" if done else "FLATTEN_SELL_WORKING", flatten_actions=actions,
-                 flatten_sell_client_order_id=sell_client_id if existing_sell else None,
-                 flatten_sell_state=existing_sell["broker_state"] if existing_sell else None,
+        prior = f" (attempt {attempt}; the previous SELL ended {sells[-1][1]['broker_state']})" if sells else ""
+        actions.append(f"market SELL {to_sell} submitted{prior}: {order['broker_state']}")
+        sells.append((client_id, order))
+        sell_pending = order["broker_state"] not in _TERMINAL
+        if order["broker_state"] == "filled":
+            to_sell = 0
+    last_id, last_sell = sells[-1] if sells else (None, None)
+    # Done only when nothing is held and no SELL can still fill; a SELL that ended unfilled is not "working".
+    done = to_sell == 0 and not sell_pending
+    status = "FLATTENED" if done else "FLATTEN_SELL_WORKING" if sell_pending else "FLATTEN_SELL_UNFILLED"
+    state.update(status=status, flatten_actions=actions,
+                 flatten_sell_client_order_id=last_id,
+                 flatten_sell_state=last_sell["broker_state"] if last_sell else None,
                  flattened_at=now.isoformat() if done else None, flattened_by=operator)
     _write_json(state_path, state)
     return state
