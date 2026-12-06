@@ -46,6 +46,13 @@ strategy_controls:
   # (paper, shadow, live) until a separate paper plan exists; it never reaches the paper bridge.
   earnings_gap_intraday:
     mode: backtest
+  # Paper-capable research strategy (docs/volatile-swing-plan.md Step 6, amendment A1; unvalidated).
+  # Takes the settings above (backtest | shadow | paper, stage ceiling, `live` refused), but its default
+  # mode is `backtest`, including when this entry is left out. It is kept apart from the other
+  # strategies' controls, so the existing paper cycle and the selector never act on it. Changing the mode
+  # or the global stage is an operator change; the committed value stays `backtest`.
+  volatile_swing:
+    mode: backtest
 
 momentum_breakout:
   enabled: true
@@ -152,4 +159,29 @@ earnings_gap_intraday:
   trend_filter_enabled: false
   trend_benchmark: SPY
   trend_sma_sessions: 50
+
+# Volatile-stock swing mean-reversion research strategy (docs/volatile-swing-plan.md, Step 2). Not in the
+# shortlist or the generic candidate/shadow loops; its mode is set under strategy_controls above and the
+# global activation_stage does not change. The first five keys are the tuning grid (plan 4.4). Their
+# committed values are the paper parameters of plan amendment A1: setup A = A_rsi15_sma5 (the in-sample
+# best of section 5.1, which still lost money) and setup B = B_frac0.20_midpoint (the default). Both are
+# UNVALIDATED: nothing was frozen and the out-of-sample gate has not been run.
+# *_fraction are fractions; slippage_bps is basis points per side; stop-triggered exits pay
+# stop_slippage_multiplier x slippage_bps. `enabled_setups` (A, B) lets one grid configuration run a
+# single setup. Changing any value changes the run identity.
+volatile_swing:
+  enabled: true
+  setup_a_rsi2_entry: 15  # A_rsi15_sma5: plan section 5.1, amendment A1 (unvalidated)
+  setup_a_exit_sma_days: 5
+  setup_b_range_entry_fraction: 0.20
+  setup_b_range_exit: midpoint
+  atr_period: 14
+  atr_stop_multiple: 3
+  maximum_holding_days: 5
+  max_open_positions: 6
+  risk_fraction: 0.0075
+  max_symbol_equity_fraction: 0.10
+  slippage_bps: 10  # per side
+  stop_slippage_multiplier: 2
+  enabled_setups: [A, B]
 

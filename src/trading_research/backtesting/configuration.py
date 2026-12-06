@@ -34,6 +34,13 @@ class BacktestConfiguration:
         markets=("US",), blocked_categories=("FOMC", "CPI", "NONFARM_PAYROLLS"),
     )
     benchmark_symbol: str | None = None
+    # Opt-in engine options (volatile-swing plan, Step 3). Every default preserves the legacy behaviour and
+    # is left out of the configuration hash, so existing run IDs are unchanged.
+    trailing_stop: bool = True  # False: the stop is never ratcheted up
+    use_target: bool = True  # False: no target is set and the target branch is skipped
+    max_open_positions: int | None = None  # new entries are rejected once this many positions are open
+    max_symbol_equity_fraction: Decimal | None = None  # caps one position's notional at this share of equity
+    stop_slippage_multiplier: Decimal = Decimal("1")  # scales slippage on STOP and STOP_GAP exits only
 
     def __post_init__(self) -> None:
         if self.end_date < self.start_date or not self.symbols:
@@ -45,5 +52,15 @@ class BacktestConfiguration:
                 raise BacktestError("risk fractions must be in (0,1)")
         if self.slippage_bps < 0 or self.fee_per_order < 0:
             raise BacktestError("slippage and fees must be non-negative")
+        if self.max_open_positions is not None and (
+            isinstance(self.max_open_positions, bool) or self.max_open_positions <= 0
+        ):
+            raise BacktestError("max_open_positions must be a positive integer when set")
+        if self.max_symbol_equity_fraction is not None and not (
+            Decimal("0") < self.max_symbol_equity_fraction <= Decimal("1")
+        ):
+            raise BacktestError("max_symbol_equity_fraction must be in (0,1] when set")
+        if not self.stop_slippage_multiplier.is_finite() or self.stop_slippage_multiplier < 1:
+            raise BacktestError("stop_slippage_multiplier must be at least 1")
         if self.ambiguity_policy != AMBIGUITY_CONSERVATIVE_STOP_FIRST:
             raise BacktestError("only conservative stop-first ambiguity handling is supported")

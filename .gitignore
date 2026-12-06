@@ -48,4 +48,10 @@ data/.dashboard_runtime/
 reports/intraday-gap-*
 reports/tuning/*
 
+# Generated volatile_swing tuning / out-of-sample reports and the empty ledger lock (never committed;
+# the frozen file and its .oos-ledger.json under config/ are the committed record)
+reports/volatile-swing/
+reports/volatile-swing-oos/
+config/*.oos-ledger.lock
+
 .DS_Store

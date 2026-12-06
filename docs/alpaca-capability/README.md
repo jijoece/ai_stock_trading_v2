@@ -12,7 +12,10 @@ and no open order (the pre-existing AAPL share was untouched).
 **What this does not show.** Paper trading is not live. Fills here are simulated by Alpaca. Not demonstrated, and
 still open: partial parent fills, a gap through a stop, GTC age expiry, split and dividend handling, rate-limit
 headers, order-event streams, and whether a GTC stop survives past a close (the overnight check needs a resting
-stop observed after one session end).
+stop observed after one session end). The operator-run tooling for that check is
+`scripts/volatile_swing_overnight_gtc_check.py` (`place`, `observe`, `flatten`); see the
+[stage 6 runbook](../runbooks/strategy-paper-testing.md#1-the-overnight-gtc-gate-once-before-anything-else).
+It has not been run, and the check is not shown.
 
 ## ADR Section 4A assumptions
 

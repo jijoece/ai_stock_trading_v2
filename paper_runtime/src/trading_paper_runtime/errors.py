@@ -26,6 +26,10 @@ class ErrorCode:
     BROKER_ERROR = "BROKER_ERROR"
     BROKER_TIMEOUT = "BROKER_TIMEOUT"
     SUBMISSION_UNKNOWN = "SUBMISSION_UNKNOWN"
+    # paper-runtime.v3: the broker definitively refused a request (for
+    # example Alpaca 40310000 "insufficient qty available" when a resting
+    # stop holds the shares). The order was not created; never retryable.
+    BROKER_REJECTED = "BROKER_REJECTED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 

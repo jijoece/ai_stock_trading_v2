@@ -113,6 +113,48 @@ class ExecutionSection:
 
 
 @dataclass(frozen=True)
+class AttachedOrdersSection:
+    """`external_broker.attached_orders`: the broker-held GTC stop order
+    manager (`paper_books/attached_order_manager.py`, docs/volatile-swing-plan.md
+    Step 6B). Disabled by default. Enabling it here is necessary but not
+    sufficient: the manager's gate also requires external submission, a current
+    recurring-scheduler activation, the strategy at `paper` mode and stage 6+,
+    and the operator-recorded overnight GTC evidence file. Live is never
+    possible (the runtime and every config section refuse it)."""
+
+    enabled: bool = False
+    # Repository-relative path of the operator-recorded overnight GTC check
+    # evidence (JSON). None means "not recorded": the gate refuses.
+    overnight_gtc_evidence_path: str | None = None
+    # One share per entry until partial-fill leg coverage is shown at Alpaca.
+    one_share_per_entry: bool = True
+    # How long a submitted exit SELL may stay unfilled during the regular
+    # session before the stop is re-placed and a critical alert raised.
+    exit_fill_timeout_seconds: int = 300
+    # Re-place a resting GTC stop before it reaches this age (Alpaca expires
+    # GTC orders after about 90 days).
+    gtc_stop_max_age_days: int = 75
+
+    def __post_init__(self) -> None:
+        # A missing evidence path is not a config error: the manager's gate
+        # refuses with a clear reason. Only the shapes are validated here.
+        if self.overnight_gtc_evidence_path is not None and (
+            not self.overnight_gtc_evidence_path.strip() or self.overnight_gtc_evidence_path.startswith("/")
+            or ".." in self.overnight_gtc_evidence_path.split("/")
+        ):
+            raise PaperBooksConfigError(
+                "external_broker.attached_orders.overnight_gtc_evidence_path must be a repository-relative path"
+            )
+        if not 30 <= self.exit_fill_timeout_seconds <= 3_600:
+            raise PaperBooksConfigError("external_broker.attached_orders.exit_fill_timeout_seconds must be in [30,3600]")
+        if not 1 <= self.gtc_stop_max_age_days <= 85:
+            raise PaperBooksConfigError("external_broker.attached_orders.gtc_stop_max_age_days must be in [1,85]")
+
+
+_DISABLED_ATTACHED_ORDERS_SECTION = AttachedOrdersSection()
+
+
+@dataclass(frozen=True)
 class ExternalBrokerSection:
     enabled: bool
     provider: str
@@ -127,6 +169,7 @@ class ExternalBrokerSection:
     maximum_retry_attempts: int = 1
     order_lease_ttl_seconds: int = 45
     order_lease_heartbeat_seconds: int = 10
+    attached_orders: AttachedOrdersSection = _DISABLED_ATTACHED_ORDERS_SECTION
 
     def __post_init__(self) -> None:
         if self.provider not in KNOWN_EXTERNAL_BROKER_PROVIDERS:
@@ -973,9 +1016,38 @@ def load_paper_books_config(path: str | Path | None = None) -> PaperBooksConfigu
                 "require_explicit_preview", "require_recent_preview_seconds",
                 "maximum_order_notional_usd", "maximum_daily_notional_usd", "permitted_order_types",
                 "permitted_time_in_force", "maximum_retry_attempts",
-                "order_lease_ttl_seconds", "order_lease_heartbeat_seconds",
+                "order_lease_ttl_seconds", "order_lease_heartbeat_seconds", "attached_orders",
             },
             "external_broker",
+        )
+        attached_raw = external_raw.get("attached_orders", {})
+        if not isinstance(attached_raw, dict):
+            raise PaperBooksConfigError("external_broker.attached_orders must be a mapping")
+        _require_no_unknown_keys(
+            attached_raw,
+            {
+                "enabled", "overnight_gtc_evidence_path", "one_share_per_entry",
+                "exit_fill_timeout_seconds", "gtc_stop_max_age_days",
+            },
+            "external_broker.attached_orders",
+        )
+        evidence_path = attached_raw.get("overnight_gtc_evidence_path")
+        if evidence_path is not None and not isinstance(evidence_path, str):
+            raise PaperBooksConfigError("external_broker.attached_orders.overnight_gtc_evidence_path must be a string")
+        attached_orders_section = AttachedOrdersSection(
+            enabled=_strict_bool(attached_raw.get("enabled", False), "external_broker.attached_orders.enabled"),
+            overnight_gtc_evidence_path=evidence_path,
+            one_share_per_entry=_strict_bool(
+                attached_raw.get("one_share_per_entry", True), "external_broker.attached_orders.one_share_per_entry",
+            ),
+            exit_fill_timeout_seconds=_strict_int(
+                attached_raw.get("exit_fill_timeout_seconds", 300),
+                "external_broker.attached_orders.exit_fill_timeout_seconds", minimum=30, maximum=3_600,
+            ),
+            gtc_stop_max_age_days=_strict_int(
+                attached_raw.get("gtc_stop_max_age_days", 75),
+                "external_broker.attached_orders.gtc_stop_max_age_days", minimum=1, maximum=85,
+            ),
         )
         enabled_book_ids = external_raw.get("enabled_book_ids", [])
         permitted_order_types = external_raw.get("permitted_order_types", ["limit"])
@@ -1025,6 +1097,7 @@ def load_paper_books_config(path: str | Path | None = None) -> PaperBooksConfigu
                 external_raw.get("order_lease_heartbeat_seconds", 10),
                 "external_broker.order_lease_heartbeat_seconds", minimum=1, maximum=3_600,
             ),
+            attached_orders=attached_orders_section,
         )
     except PaperBooksConfigError:
         raise
