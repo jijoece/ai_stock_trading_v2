@@ -198,6 +198,46 @@ def test_flatten_of_an_unfilled_check_only_cancels(h):
     assert not [o for o in h.gateway._attached.values() if o.order_type == "MARKET"]
 
 
+def _markets(h):
+    return [o for o in h.gateway._attached.values() if o.order_type == "MARKET"]
+
+
+def test_flatten_keeps_the_stop_while_the_parent_cancel_is_refused(h):
+    # A BUY whose cancel the broker refused can still fill; removing its stop now would leave that share bare.
+    place(h)
+    h.clock.now = IN_SESSION + timedelta(minutes=5)
+    h.gateway.inject_fault("cancel", "reject")
+    with pytest.raises(check.OvernightCheckError) as excinfo:
+        flatten(h)
+    assert excinfo.value.code == "PARENT_CANCEL_UNCONFIRMED"
+    assert parent(h).state == "new" and leg(h).state == "held"   # the stop leg is untouched
+    assert check._read_state(h.state)["status"] == "FLATTEN_INCOMPLETE"
+    state = flatten(h)                                            # re-run: the cancel goes through
+    assert parent(h).state == "canceled" and leg(h).state == "canceled"
+    assert state["status"] == "FLATTENED"
+
+
+def test_flatten_waits_for_a_pending_parent_cancel_and_sells_what_it_bought(h):
+    place(h)
+    h.clock.now = IN_SESSION + timedelta(minutes=5)
+    h.gateway.cancel_settles_immediately = False
+    with pytest.raises(check.OvernightCheckError) as excinfo:
+        flatten(h)
+    assert excinfo.value.code == "PARENT_CANCEL_UNCONFIRMED"
+    assert parent(h).state == "pending_cancel" and leg(h).state == "held"
+    assert _markets(h) == []
+    # A pending-cancel BUY can still execute at a real broker: model the late fill, then the cancel settling.
+    parent(h).state = "new"
+    h.gateway.fill_attached(parent(h).broker_order_id, quantity=1, price="50.00")
+    assert leg(h).state in ("new", "accepted")                    # the share is protected by its stop
+    h.gateway.cancel_settles_immediately = True
+    state = flatten(h)
+    assert leg(h).state == "canceled"
+    (sell,) = _markets(h)                                         # the late-filled share is sold, not stranded
+    assert (sell.side, sell.quantity) == ("SELL", 1)
+    assert state["status"] == "FLATTEN_SELL_WORKING"
+
+
 class _NoShutdown:
     """The operator entry shuts its runtime down; keep the shared in-process client alive across calls."""
 

@@ -322,20 +322,28 @@ def flatten_overnight_check(
         _write_json(state_path, state)
         return state
     sell_client_id = f"vsa-{book_id.lower()}-gf-{_hash({'flatten': state['parent_client_order_id']}, 32)}"
-    existing_sell = runtime.get_order_with_legs(book_id, client_order_id=sell_client_id)
-    sold = sum(leg["filled_quantity"] for leg in tree["legs"])
-    sold += existing_sell["filled_quantity"] if existing_sell else 0
-    held = tree["filled_quantity"] - sold
-    broker_position = 0
-    for position in runtime.get_external_positions(book_id).get("positions", []):
-        if position.get("symbol") == symbol:
-            broker_position += eb._exact_int(position.get("quantity"), "broker position quantity")
-    to_sell = max(0, min(held, broker_position))
-    sell_pending = existing_sell is not None and existing_sell["broker_state"] not in _TERMINAL
-    if to_sell > 0 and not sell_pending and not is_market_open(now):
-        raise OvernightCheckError(
-            "OUTSIDE_REGULAR_SESSION", "a share is held: flatten during a regular session (the stop stays in place)",
-        )
+
+    def holdings(tree: dict) -> tuple[int, dict | None, bool]:
+        existing_sell = runtime.get_order_with_legs(book_id, client_order_id=sell_client_id)
+        sold = sum(leg["filled_quantity"] for leg in tree["legs"])
+        sold += existing_sell["filled_quantity"] if existing_sell else 0
+        held = tree["filled_quantity"] - sold
+        broker_position = 0
+        for position in runtime.get_external_positions(book_id).get("positions", []):
+            if position.get("symbol") == symbol:
+                broker_position += eb._exact_int(position.get("quantity"), "broker position quantity")
+        sell_pending = existing_sell is not None and existing_sell["broker_state"] not in _TERMINAL
+        return max(0, min(held, broker_position)), existing_sell, sell_pending
+
+    def refuse_outside_session(to_sell: int, sell_pending: bool) -> None:
+        if to_sell > 0 and not sell_pending and not is_market_open(now):
+            raise OvernightCheckError(
+                "OUTSIDE_REGULAR_SESSION",
+                "a share is held: flatten during a regular session (the stop stays in place)",
+            )
+
+    to_sell, existing_sell, sell_pending = holdings(tree)
+    refuse_outside_session(to_sell, sell_pending)
     if tree["broker_state"] not in _TERMINAL:
         try:
             runtime.cancel_attached_order(book_id, tree["broker_order_id"], fingerprint)
@@ -343,6 +351,18 @@ def flatten_overnight_check(
             pass  # the re-read below is the only truth
         actions.append(f"parent {tree['broker_order_id']} cancel requested")
         tree = runtime.get_order_with_legs(book_id, client_order_id=state["parent_client_order_id"]) or tree
+        if tree["broker_state"] not in _TERMINAL:
+            # A BUY whose cancel was refused or is still `pending_cancel` can yet fill: its stop stays until the
+            # broker shows it ended.
+            state.update(status="FLATTEN_INCOMPLETE", flatten_actions=actions)
+            _write_json(state_path, state)
+            raise OvernightCheckError(
+                "PARENT_CANCEL_UNCONFIRMED",
+                f"the check entry's cancel is not confirmed ({tree['broker_state']}); the stop stays, re-run flatten",
+            )
+        # The BUY may have filled before its cancel took effect: size the sale, and the session check, afresh.
+        to_sell, existing_sell, sell_pending = holdings(tree)
+        refuse_outside_session(to_sell, sell_pending)
     for leg in tree["legs"]:
         if leg["broker_state"] in _WORKING or leg["broker_state"] in ("held", "pending_cancel"):
             if leg["broker_state"] != "pending_cancel":
