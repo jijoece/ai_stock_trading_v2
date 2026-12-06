@@ -328,13 +328,20 @@ needs, on Alpaca paper only.
   Alpaca. The order manager (`paper_books/attached_order_manager.py`) has
   OTO GTC entries, validity-window cancels, the coverage check with one
   corrective sell, A4 option 2 exits, leg-aware reconciliation with orphan
-  cleanup, and broker-fill recording. The overnight GTC check tooling is
+  cleanup, and broker-fill recording. Broker fills are applied to the
+  local book ledger in the same write, so the local exits and the breakers
+  see broker positions. The lifecycle leaves an attached book's entries to
+  the manager and its stop exits to the broker stop. It records signal,
+  time and manual exits for the manager's exit pass, which runs one A4
+  option 2 exit per decision. The manual order flow refuses the book. The
+  operator passes are `volatile-swing-attached submit|exits|manage|reconcile`.
+  The overnight GTC check tooling is
   `scripts/volatile_swing_overnight_gtc_check.py` (`place`, `observe`,
   `flatten`; operator only, **not yet run**, so the gate stays closed). The
-  read-only D19 report is `scripts/volatile_swing_soak_report.py`. Still open
-  before stage 6 can run: broker fills are not applied to the local book
-  ledger (so local signal and time exits and the breaker do not see broker
-  positions), and the manager has no CLI or scheduled entry. Operator steps:
+  read-only D19 report is `scripts/volatile_swing_soak_report.py`. What
+  stage 6 still needs is all operator work: the overnight GTC evidence, the
+  reviewed config and stage changes, the reconciliation baseline and the
+  scheduler activation. Operator steps:
   [stages 6 and 7 runbook](runbooks/strategy-paper-testing.md#stages-6-and-7-for-volatile_swing-alpaca-paper-broker-held-stops).
 
 ## 6. Acceptance gate (out of sample, after costs)

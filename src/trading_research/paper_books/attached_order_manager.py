@@ -23,9 +23,8 @@ What it does
   at mode `paper` and stage >= STAGE_6_SUPERVISED_ALPACA_PAPER, and the
   operator-recorded overnight GTC evidence file. Anything missing refuses with
   every reason. Live is never possible: the runtime client is paper only.
-  Until broker fills are applied to the local paper-book ledger
-  (`LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE`), the gate stays closed whatever the
-  configuration says.
+  `LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE` is a code-level kill: False closes the
+  gate whatever the configuration says.
 * **Entries** (`submit_attached_entry`): before 09:30 ET on the entry session,
   one OTO GTC order per approved intent: a LIMIT BUY at the signal's limit
   (rounded down to the tick) carrying a stop-market SELL leg at the signal's
@@ -54,7 +53,13 @@ What it does
   entries halt) until a later pass finds the scope consistent.
 * **Fills** (`record_broker_fills`): every broker fill of an entry's orders
   is appended to `paper_external_broker_fills` for the D19 soak report
-  (`forward_testing/volatile_swing_soak.py`).
+  (`forward_testing/volatile_swing_soak.py`) and, in the same write, applied
+  to the local book ledger (positions, cash, the entry's reservation).
+* **Exit pass** (`run_attached_exits`): the lifecycle's signal, time and
+  manual exit decisions for a broker-held position become A4 option 2 exits,
+  one attempt per decision. Stop exits are the broker stop's own.
+* **Operator passes** (`run_attached_pass`, CLI `volatile-swing-attached`):
+  submit, exits, manage, reconcile.
 
 Nothing here cancels a resting stop except an explicit exit or the cleanup
 of an orphan stop whose entry holds no shares; the kill switch
@@ -102,15 +107,13 @@ MINIMUM_STAGE = "STAGE_6_SUPERVISED_ALPACA_PAPER"
 EVIDENCE_SCHEMA = "volatile-swing-overnight-gtc-evidence.v1"
 MARKET_TZ = ZoneInfo("America/New_York")
 
-# Hard block for Stage 6. `record_broker_fills` only appends broker fills to
-# `paper_external_broker_fills`; nothing yet applies them to the local book's
-# positions, cash, intent status or drawdown breaker, and the local signal exit
-# and time stop cannot see broker-held positions. Enabling broker actions before
-# that bridge exists would leave the local risk state blind to real paper
-# positions, so the gate refuses while this is False. Only the change that
-# implements and tests the fill bridge may set it to True; it is a code
-# constant, not configuration, so no config edit can open the gate.
-LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE = False
+# Stage 6 prerequisite, now met: `record_broker_fills` applies every broker fill
+# to the local book's positions, cash and reservations (`_apply_fill_to_ledger`),
+# the lifecycle sees broker-held positions and leaves their exits to
+# `run_attached_exits`, and the drawdown breaker values the ledger. A code
+# constant, not configuration: setting it back to False closes the gate for
+# every broker action whatever the configuration says.
+LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE = True
 
 EXIT_REASONS = ("SIGNAL_EXIT", "TIME_STOP", "OPERATOR_EXIT")
 
@@ -1634,6 +1637,33 @@ def reconcile_attached_orders(
                                 for symbol, values in mismatched.items()]})
     return {"book_id": book_id, "scopes": report, "positions": positions,
             "consistent": all(item["cleared"] for item in report)}
+
+
+# The operator's passes (`volatile-swing-attached`), in the D17 day's order: submit before 09:30 ET; during the
+# session exits, then manage and reconcile.
+ATTACHED_PASSES = ("submit", "exits", "manage", "reconcile")
+
+
+def run_attached_pass(
+    conn: sqlite3.Connection, *, pass_name: str, runtime: AttachedOrderRuntime, config: PaperBooksConfiguration,
+    strategy_config: StrategyConfig, repo_root: Path, operator: str, clock: Callable[[], datetime] | None = None,
+) -> dict:
+    """Run one pass on the book's attached orders. Every pass is behind the gate. The kill switch is the
+    book database's shadow pause (`shadow-kill`), which `new_entry_block_reasons` reads: it blocks the submit
+    pass only, never a stop, exit or reconciliation."""
+    if pass_name not in ATTACHED_PASSES:
+        raise eb.ExternalPaperError("PASS_INVALID", f"pass must be one of {ATTACHED_PASSES}")
+    book_id = config.baseline.book_id
+    if pass_name == "submit":
+        return submit_attached_entries(
+            conn, book_id=book_id, runtime=runtime, config=config, strategy_config=strategy_config,
+            repo_root=repo_root, operator=operator, kill_switch_enabled=False, clock=clock,
+        )
+    passes = {"exits": run_attached_exits, "manage": manage_attached_orders, "reconcile": reconcile_attached_orders}
+    return passes[pass_name](
+        conn, book_id=book_id, runtime=runtime, config=config, strategy_config=strategy_config, repo_root=repo_root,
+        operator=operator, clock=clock,
+    )
 
 
 def book_reconcile_scope(book_id: str) -> str:

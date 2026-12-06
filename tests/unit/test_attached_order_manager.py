@@ -119,8 +119,7 @@ class Harness:
         monkeypatch.setattr(dispatcher_module, "datetime", FrozenDatetime)
         monkeypatch.setattr(det_module, "_ATTACHED_EPOCH", PRE_OPEN)
         monkeypatch.setattr(manager, "current_activation_state", lambda conn: ActivationState("ACTIVE", {}))
-        # Test seam: the shipped hard block (no local-ledger fill bridge yet) is
-        # lifted so the manager's broker paths can be exercised in process.
+        # Pinned so these tests do not depend on the shipped value of the code-level kill.
         monkeypatch.setattr(manager, "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE", True)
         self.gateway = det_module.DeterministicBrokerGateway(partial_fill_leg_policy=policy)
         runtime_config = RuntimeConfiguration(
@@ -304,9 +303,9 @@ def test_gate_requires_stage_six_and_valid_overnight_evidence(h, tmp_path):
                                                         book_id=BOOK, repo_root=h.root).allowed
 
 
-def test_stage_six_is_hard_blocked_until_broker_fills_reach_the_local_ledger(h, monkeypatch):
-    # REVIEW_FINDINGS P1: broker fills are only recorded, not applied to the local
-    # book, so the shipped gate must refuse even with every other condition met.
+def test_the_code_level_kill_closes_the_gate_whatever_the_configuration_says(h, monkeypatch):
+    # LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE = False refuses every broker action even with every
+    # other condition met (it was the hard block until the ledger fill bridge landed).
     assert manager.evaluate_attached_order_gate(h.conn, config=h.config, strategy_config=h.strategy,
                                                 book_id=BOOK, repo_root=h.root).allowed
     monkeypatch.setattr(manager, "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE", False)
@@ -322,11 +321,15 @@ def test_stage_six_is_hard_blocked_until_broker_fills_reach_the_local_ledger(h, 
     assert h.gateway.attached_calls == [] and h.orders() == []
 
 
-def test_shipped_module_keeps_the_local_ledger_hard_block_closed():
+def test_the_ledger_bridge_flag_is_one_code_constant_and_set_only_alongside_the_bridge():
+    # The flag is a literal in code (no configuration can set it), and it is True only because the bridge it
+    # stands for exists: broker fills reach the ledger and the lifecycle hands exits to the exit pass.
     source = (ROOT / "src" / "trading_research" / "paper_books" / "attached_order_manager.py").read_text()
     assigned = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Assign)
                 and any(getattr(t, "id", None) == "LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE" for t in node.targets)]
-    assert len(assigned) == 1 and isinstance(assigned[0].value, ast.Constant) and assigned[0].value.value is False
+    assert len(assigned) == 1 and isinstance(assigned[0].value, ast.Constant) and assigned[0].value.value is True
+    assert callable(getattr(manager, "_apply_fill_to_ledger", None))
+    assert callable(getattr(manager, "run_attached_exits", None))
 
 
 @pytest.mark.parametrize("change, needle", [
