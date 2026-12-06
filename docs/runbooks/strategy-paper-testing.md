@@ -523,6 +523,11 @@ mismatch for the book's reconciliation, so flatten before enabling stage 6.
 
 ### 2. Enable the attached-order section
 
+Start stage 6 with the book flat: no open position and no pending entry left from stage 5. A
+local simulated position has no broker order behind it, so the `exits` pass never sells it
+and reconciliation reports it as a `POSITION_MISMATCH` (the ledger holds what the broker
+does not), which halts new entries.
+
 In reviewed changes, after the evidence is committed:
 
 - `config/paper_books.volatile_swing.yaml`: `external_broker.enabled: true`,
