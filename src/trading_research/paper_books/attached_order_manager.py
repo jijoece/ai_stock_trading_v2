@@ -1200,6 +1200,13 @@ def request_attached_exit(
         if not _exit_active(conn, view):
             if view.held <= 0:
                 return {"exit": "NOTHING_HELD"}
+            # Rechecked under the lease: an overlapping exit pass may have passed `run_attached_exits`'s early check
+            # and finished (or failed) its attempt for this decision before this call took the lease.
+            if exit_decision_id is not None and _decision_attempted(
+                conn, book_id=book_id, intent_id=paper_order_intent_id,
+                reason=_decision_reason(exit_reason, exit_decision_id),
+            ):
+                return {"exit": "ALREADY_ATTEMPTED"}
             ordinal = len(view.exit_orders) + 1
             identity = {"entry": plan.client_order_id, "kind": "x", "ordinal": ordinal}
             client_order_id = _client_id(book_id, "x", identity)

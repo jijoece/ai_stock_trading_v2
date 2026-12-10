@@ -99,6 +99,23 @@ def test_a_failed_exit_is_retried_only_by_a_later_decision(h):
     assert retry["exit_decision_id"] == "exit-2" and retry["exit"] == "WORKING"
 
 
+def test_an_overlapping_pass_does_not_retry_a_decision_another_pass_already_attempted(h):
+    # Two passes both see no attempt for the decision; the first takes the lease, its SELL is rejected and the stop
+    # re-placed. The second then reaches `request_attached_exit` with the same decision: the check under the lease
+    # must refuse it, or it would take the re-placed stop down again for a retry the decision never allowed.
+    _filled(h)
+    _decide(h, "EXIT_SIGNAL", AFTER_CLOSE)
+    h.clock.now = IN_SESSION + timedelta(days=1)
+    h.gateway.inject_fault("submit_exit", "reject")
+    assert _exits(h)[0]["exit"] == "FAILED_STOP_REPLACED"
+    legs_before = len(h.orders())
+    late = manager.request_attached_exit(h.conn, paper_order_intent_id="intent-1", exit_reason="SIGNAL_EXIT",
+                                         exit_decision_id="exit-1", **h.kwargs())
+    assert late == {"exit": "ALREADY_ATTEMPTED"}
+    assert h.orders("MARKET") == []
+    assert len(h.orders()) == legs_before, "no stop cancelled or order sent"
+
+
 def test_stop_decisions_and_decisions_before_the_fill_are_left_alone(h):
     _decide(h, "EXIT_SIGNAL", PRE_OPEN - timedelta(days=1), decision_id="stale")
     _filled(h)
