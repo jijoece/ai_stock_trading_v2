@@ -53,10 +53,9 @@ from . import daily_risk as daily_risk_module
 from . import risk as risk_module
 from .allocation import normalize_stop
 from .config import ATTACHED_ORDERS_STRATEGY_ID, PaperBooksConfiguration
-from .strategy_exposure import read_book_exposure
+from .strategy_exposure import read_book_exposure, unfilled_buys
 from .models import (
     APPROVED_RISK_DECISIONS,
-    INTENT_STATUS_PENDING_SUBMISSION,
     ORDER_SIDE_BUY,
     RISK_REJECTED_DAILY_LOSS_LIMIT,
     RISK_REJECTED_DRAWDOWN_LIMIT,
@@ -232,31 +231,23 @@ def _committed_daily_new_notional(conn, book_id: str, market_date: date) -> Deci
 
 
 def _pending_new_position_count(conn, book_id: str) -> int:
-    """Distinct symbols with a pending BUY that will open a position the book does not hold yet.
+    """Distinct symbols with a BUY that can still fill and will open a position the book does not hold yet.
 
-    `build_portfolio_context` counts only filled positions, and the later lifecycle fill does not re-check
-    `max_open_positions`, so without this a batch of approvals can fill past the limit."""
+    `build_portfolio_context` counts only filled positions, and neither the later lifecycle fill nor an
+    attached entry's broker fill re-checks `max_open_positions`, so without this a batch of approvals can fill
+    past the limit. An entry working at the broker (`unfilled_buys`) counts like a local pending one."""
     held = {position["symbol"] for position in pb_repo.list_positions(conn, book_id, open_only=True)}
-    return len({
-        order["symbol"] for order in pb_repo.list_order_intents(conn, book_id)
-        if order["side"] == ORDER_SIDE_BUY and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-        and order["symbol"] not in held
-    })
+    return len({order.symbol for order in unfilled_buys(conn, book_id) if order.symbol not in held})
 
 
 def _pending_symbol_notional(conn, book_id: str, symbol: str) -> Decimal:
-    """Notional reserved by pending BUYs of `symbol`, which no filled position reflects yet.
+    """Notional of `symbol`'s BUYs that can still fill, which no filled position reflects yet.
 
-    The position-weight and symbol-concentration caps read only the filled position value, and the later
-    lifecycle fill does not re-check them, so successive approvals for one symbol would each get a full allowance."""
-    return sum(
-        (
-            Decimal(order["notional_usd"]) for order in pb_repo.list_order_intents(conn, book_id)
-            if order["side"] == ORDER_SIDE_BUY and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-            and order["symbol"] == symbol
-        ),
-        Decimal("0"),
-    )
+    The position-weight and symbol-concentration caps read only the filled position value, and neither the
+    later lifecycle fill nor a broker fill re-checks them, so successive approvals for one symbol would each get
+    a full allowance. A partly filled entry counts only its unfilled remainder; its filled shares are in the
+    position value already."""
+    return sum((order.notional_usd for order in unfilled_buys(conn, book_id) if order.symbol == symbol), Decimal("0"))
 
 
 def _sizing_risk_fraction(cfg: PaperBooksConfiguration) -> Decimal:
@@ -269,11 +260,7 @@ def _sizing_risk_fraction(cfg: PaperBooksConfiguration) -> Decimal:
 def _holds_or_awaits(conn, book_id: str, symbol: str) -> bool:
     if any(position["symbol"] == symbol for position in pb_repo.list_positions(conn, book_id, open_only=True)):
         return True
-    return any(
-        order["symbol"] == symbol and order["side"] == ORDER_SIDE_BUY
-        and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-        for order in pb_repo.list_order_intents(conn, book_id)
-    )
+    return any(order.symbol == symbol for order in unfilled_buys(conn, book_id))
 
 
 def _risk_state_fingerprint(conn, book_id: str) -> tuple:
