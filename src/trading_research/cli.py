@@ -3320,6 +3320,64 @@ def volatile_swing_paper_cycle_cli(
         return {"error": _sanitized_cli_error(exc)}
 
 
+def volatile_swing_attached_cli(
+    db_path: Path, *, pass_name: str, operator: str, confirm_paper_orders: bool, strategy_config: Path | None,
+    paper_books_config: Path | None, runtime_factory=None,
+) -> dict:
+    """`volatile-swing-attached` CLI command (docs/volatile-swing-plan.md Step 6B). OPERATOR ONLY.
+
+    One pass of the broker-held attached-order manager on the volatile_swing book, on Alpaca PAPER through the
+    isolated paper runtime: `submit` (OTO GTC entries, before 09:30 ET), `exits` (lifecycle exit decisions,
+    regular session), `manage` (validity cancels, stop coverage, exits in progress, GTC age) and `reconcile`
+    (leg-aware; may cancel orphan orders). Every pass may place or cancel paper orders, so it needs
+    `--confirm-paper-orders`. The manager's gate is checked before the credentialed runtime child starts.
+    """
+    from .paper_books import attached_order_manager as manager
+    from .paper_books import external_broker as eb
+    from .forward_testing.volatile_swing_paper_cycle import DEFAULT_PAPER_BOOKS_CONFIG_PATH
+    from .paper_books.config import PaperBooksConfigError, load_paper_books_config
+    from .strategies.config import StrategyConfigError, load_strategy_config
+
+    if not confirm_paper_orders:
+        return {"error": {"code": "CONFIRMATION_REQUIRED",
+                          "message": "every attached-order pass may place or cancel Alpaca paper orders; "
+                                     "pass --confirm-paper-orders"}}
+    try:
+        cfg = load_paper_books_config(paper_books_config or DEFAULT_PAPER_BOOKS_CONFIG_PATH)
+        strategy = load_strategy_config(strategy_config)
+    except PaperBooksConfigError as exc:
+        return {"error": {"code": "PAPER_BOOKS_CONFIG_ERROR", "message": _bounded_message(exc)}}
+    except StrategyConfigError:
+        return {"error": {"code": "STRATEGY_CONFIG_ERROR", "message": "strategy configuration is missing or invalid"}}
+    try:
+        with session(db_path) as conn:
+            gate = manager.evaluate_attached_order_gate(
+                conn, config=cfg, strategy_config=strategy, book_id=cfg.baseline.book_id, repo_root=REPO_ROOT,
+            )
+            if not gate.allowed:
+                return {"error": {"code": "ATTACHED_ORDERS_GATE_CLOSED", "reasons": list(gate.reasons)}}
+            runtime = (runtime_factory or _build_attached_runtime)()
+            try:
+                return manager.run_attached_pass(
+                    conn, pass_name=pass_name, runtime=runtime, config=cfg, strategy_config=strategy,
+                    repo_root=REPO_ROOT, operator=operator,
+                )
+            finally:
+                shutdown = getattr(runtime, "shutdown", None)
+                if callable(shutdown):
+                    shutdown()
+    except eb.ExternalPaperError as exc:
+        return {"error": {"code": exc.code, "message": exc.message}}
+    except Exception as exc:
+        return {"error": _sanitized_cli_error(exc)}
+
+
+def _build_attached_runtime():  # pragma: no cover - operator-only, starts the credentialed child
+    from .paper_books.overnight_gtc_check import _build_runtime
+
+    return _build_runtime()
+
+
 def strategy_shadow_update_cli(
     db_path: Path, *, as_of, data_source: str, snapshot: Path | None, strategy: str | None, slippage_bps,
     fee_per_order, price_adjustment: str, strategy_config: Path | None,
@@ -4008,6 +4066,20 @@ def main(argv: list[str] | None = None) -> int:
     p_vs_cycle.add_argument("--paper-books-config", type=Path, default=None, help="Alternative paper-books config (default config/paper_books.volatile_swing.yaml)")
     p_vs_cycle.add_argument("--db", type=Path, default=None, help="SQLite database (default: data/volatile-swing-paper.sqlite3, the volatile_swing paper database)")
 
+    p_vs_attached = sub.add_parser(
+        "volatile-swing-attached",
+        help="OPERATOR ONLY: one pass of the volatile_swing broker-held GTC stop order manager on Alpaca paper "
+             "(submit, exits, manage or reconcile; needs stage 6 and the overnight GTC evidence)",
+    )
+    p_vs_attached.add_argument("pass_name", choices=("submit", "exits", "manage", "reconcile"), metavar="pass",
+                               help="submit (before 09:30 ET), exits, manage, reconcile (during the session)")
+    p_vs_attached.add_argument("--operator", required=True)
+    p_vs_attached.add_argument("--confirm-paper-orders", action="store_true",
+                               help="Required: the pass may place or cancel Alpaca paper orders")
+    p_vs_attached.add_argument("--strategy-config", type=Path, default=None, help="Alternative strategies.yaml (default config/strategies.yaml)")
+    p_vs_attached.add_argument("--paper-books-config", type=Path, default=None, help="Alternative paper-books config (default config/paper_books.volatile_swing.yaml)")
+    p_vs_attached.add_argument("--db", type=Path, default=None, help="SQLite database (default: data/volatile-swing-paper.sqlite3, the volatile_swing paper database)")
+
     p_shadow_update = sub.add_parser(
         "strategy-shadow-update",
         help="Append hypothetical outcomes for stored ELIGIBLE signals up to a closed session (no orders; needs activation stage 4)",
@@ -4133,6 +4205,18 @@ def main(argv: list[str] | None = None) -> int:
         outcome = volatile_swing_paper_cycle_cli(
             args.db if args.db is not None else VOLATILE_SWING_DB,
             as_of=args.as_of, data_source=args.data_source, snapshot=args.snapshot, feed=args.feed,
+            strategy_config=args.strategy_config, paper_books_config=args.paper_books_config,
+        )
+        print(json.dumps(outcome, indent=2, sort_keys=True, default=str))
+        return 0 if "error" not in outcome else 2
+
+    if args.command == "volatile-swing-attached":
+        from .forward_testing.volatile_swing_candidates import DEFAULT_DB_PATH as VOLATILE_SWING_DB
+
+        load_config()  # also loads .env, which the paper runtime child reads for the Alpaca paper credentials
+        outcome = volatile_swing_attached_cli(
+            args.db if args.db is not None else VOLATILE_SWING_DB, pass_name=args.pass_name,
+            operator=args.operator, confirm_paper_orders=args.confirm_paper_orders,
             strategy_config=args.strategy_config, paper_books_config=args.paper_books_config,
         )
         print(json.dumps(outcome, indent=2, sort_keys=True, default=str))

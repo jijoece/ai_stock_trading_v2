@@ -180,7 +180,9 @@ def run_strategy_paper_cycle(
     # Validate the whole configuration before anything is fetched or written: the lifecycle below touches
     # every enabled book and can enqueue external submissions, so it must not start on a config the entry
     # step would reject.
-    book_id = strategy_bridge.validate_strategy_cycle_config(cfg, experiment_policy)
+    book_id = strategy_bridge.validate_strategy_cycle_config(
+        cfg, experiment_policy, strategy_ids=(dedicated.strategy_id,) if dedicated is not None else None,
+    )
     _require_book_ownership(conn, cfg=cfg, book_id=book_id, dedicated=dedicated)
     _require_chronological(conn, book_id=book_id, close=close, as_of=as_of)
     controls = strategy_config.controls

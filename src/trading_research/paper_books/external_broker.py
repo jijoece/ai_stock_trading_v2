@@ -533,6 +533,14 @@ def _require_external_config(cfg: PaperBooksConfiguration, book_id: str, *, subm
 
 def _intent(conn: sqlite3.Connection, cfg: PaperBooksConfiguration, book_id: str, intent_id: str, now: datetime) -> dict:
     _require_external_config(cfg, book_id)
+    if cfg.external_broker.attached_orders.enabled:
+        # The attached-order manager owns every order of such a book: a manual DAY order would carry no
+        # broker-held stop (an entry) or sell shares a resting GTC stop also covers (an exit).
+        raise ExternalPaperError(
+            "ATTACHED_BOOK_MANUAL_ORDER_REFUSED",
+            f"book {book_id} uses broker-held attached orders; the manual preview/submit flow is refused "
+            "(use the volatile-swing-attached passes)",
+        )
     intent = repo.load_order_intent(conn, book_id, intent_id)
     if intent is None:
         raise ExternalPaperError("INTENT_NOT_FOUND", f"paper intent {intent_id!r} was not found in book {book_id}")

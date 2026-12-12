@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from ..storage import paper_books_repositories as repo
 from . import cash_ledger
+from .models import ATTACHED_LEDGER_FILL_RULE_VERSION
 
 RECONCILIATION_VERSION = "paper-books-reconciliation-v1"
 
@@ -82,6 +83,17 @@ def reconcile_book(conn, book_id: str, as_of: datetime, *, expected_arm: str | N
                 "type": STATUS_MISSING_FILL,
                 "detail": f"order {order['paper_order_intent_id']} status=FILLED but no fill row exists",
             })
+        elif flist and all(f["simulation_rule_version"] == ATTACHED_LEDGER_FILL_RULE_VERSION for f in flist):
+            # A broker-held attached entry: its BUY may fill fewer shares than the intent (one share per entry,
+            # or cancelled part filled), and its stop/exit/corrective SELLs are keyed to the same intent.
+            bought = sum((Decimal(f["fill_quantity"]) for f in flist if f["side"] == "BUY"), Decimal("0"))
+            sold = sum((Decimal(f["fill_quantity"]) for f in flist if f["side"] == "SELL"), Decimal("0"))
+            if bought > Decimal(order["quantity"]) or sold > bought:
+                mismatches.append({
+                    "type": STATUS_POSITION_MISMATCH,
+                    "detail": f"attached order {order['paper_order_intent_id']} bought={bought} sold={sold} "
+                              f"order_qty={order['quantity']}",
+                })
         elif flist:
             total_filled = sum(Decimal(f["fill_quantity"]) for f in flist)
             if total_filled != Decimal(order["quantity"]):
