@@ -112,6 +112,11 @@ class ExecutionSection:
             )
 
 
+# The one research strategy whose dedicated book may use broker-held attached orders
+# (`attached_order_manager.STRATEGY_ID`, which must equal it).
+ATTACHED_ORDERS_STRATEGY_ID = "volatile_swing"
+
+
 @dataclass(frozen=True)
 class AttachedOrdersSection:
     """`external_broker.attached_orders`: the broker-held GTC stop order
@@ -613,6 +618,13 @@ class PaperBooksConfiguration:
 
     def is_book_enabled(self, book_id: str) -> bool:
         return self.enabled and self.book(book_id).enabled
+
+    def uses_attached_orders(self, book_id: str) -> bool:
+        """The book's orders are the broker-held attached orders of `attached_order_manager`
+        (docs/volatile-swing-plan.md Step 6B): its entries are left for that manager (no local claim, fill or
+        manual-queue order) and its exits go through the manager's exit pass."""
+        external = self.external_broker
+        return external.enabled and book_id in external.enabled_book_ids and external.attached_orders.enabled
 
 
 def load_paper_books_config(path: str | Path | None = None) -> PaperBooksConfiguration:

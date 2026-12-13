@@ -52,11 +52,10 @@ from . import cash_ledger, order_intent, reconciliation, safety_pause, valuation
 from . import daily_risk as daily_risk_module
 from . import risk as risk_module
 from .allocation import normalize_stop
-from .config import PaperBooksConfiguration
-from .strategy_exposure import read_book_exposure
+from .config import ATTACHED_ORDERS_STRATEGY_ID, PaperBooksConfiguration
+from .strategy_exposure import read_book_exposure, unfilled_buys
 from .models import (
     APPROVED_RISK_DECISIONS,
-    INTENT_STATUS_PENDING_SUBMISSION,
     ORDER_SIDE_BUY,
     RISK_REJECTED_DAILY_LOSS_LIMIT,
     RISK_REJECTED_DRAWDOWN_LIMIT,
@@ -156,8 +155,15 @@ def signal_from_row(row) -> StrategySignal:
     return signal
 
 
-def validate_strategy_cycle_config(cfg: PaperBooksConfiguration, experiment_policy: str) -> str:
+def validate_strategy_cycle_config(
+    cfg: PaperBooksConfiguration, experiment_policy: str, *, strategy_ids: tuple[str, ...] | None = None,
+) -> str:
     """Fail closed unless `cfg` describes a local simulated BASELINE-only strategy cycle; returns the book id.
+
+    The one exception is a dedicated book with broker-held attached orders (`config.ATTACHED_ORDERS_STRATEGY_ID`,
+    `PaperBooksConfiguration.uses_attached_orders`): when the cycle runs that strategy alone (`strategy_ids`), its
+    book may be enabled for external submission, because the lifecycle then leaves every entry and exit to the
+    attached-order manager and enqueues no manual order.
 
     Callable before anything is fetched or written: the lifecycle that runs ahead of entries processes
     every enabled book and enqueues external submissions, so the whole configuration, not just the entry
@@ -198,9 +204,12 @@ def validate_strategy_cycle_config(cfg: PaperBooksConfiguration, experiment_poli
     book_id = cfg.baseline.book_id
     if not cfg.is_book_enabled(book_id):
         raise StrategyBridgeError(f"paper book {book_id!r} is not enabled in config/paper_books.yaml")
-    if cfg.external_broker.enabled and book_id in cfg.external_broker.enabled_book_ids:
+    if cfg.external_broker.enabled and book_id in cfg.external_broker.enabled_book_ids and not (
+        cfg.uses_attached_orders(book_id) and strategy_ids == (ATTACHED_ORDERS_STRATEGY_ID,)
+    ):
         raise StrategyBridgeError(
-            f"paper book {book_id!r} is enabled for external submission; the strategy cycle is local simulated only"
+            f"paper book {book_id!r} is enabled for external submission; the strategy cycle is local simulated "
+            f"only (except the dedicated {ATTACHED_ORDERS_STRATEGY_ID} book with broker-held attached orders)"
         )
     if cfg.is_book_enabled(cfg.enhanced.book_id):
         raise StrategyBridgeError(
@@ -222,31 +231,23 @@ def _committed_daily_new_notional(conn, book_id: str, market_date: date) -> Deci
 
 
 def _pending_new_position_count(conn, book_id: str) -> int:
-    """Distinct symbols with a pending BUY that will open a position the book does not hold yet.
+    """Distinct symbols with a BUY that can still fill and will open a position the book does not hold yet.
 
-    `build_portfolio_context` counts only filled positions, and the later lifecycle fill does not re-check
-    `max_open_positions`, so without this a batch of approvals can fill past the limit."""
+    `build_portfolio_context` counts only filled positions, and neither the later lifecycle fill nor an
+    attached entry's broker fill re-checks `max_open_positions`, so without this a batch of approvals can fill
+    past the limit. An entry working at the broker (`unfilled_buys`) counts like a local pending one."""
     held = {position["symbol"] for position in pb_repo.list_positions(conn, book_id, open_only=True)}
-    return len({
-        order["symbol"] for order in pb_repo.list_order_intents(conn, book_id)
-        if order["side"] == ORDER_SIDE_BUY and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-        and order["symbol"] not in held
-    })
+    return len({order.symbol for order in unfilled_buys(conn, book_id) if order.symbol not in held})
 
 
 def _pending_symbol_notional(conn, book_id: str, symbol: str) -> Decimal:
-    """Notional reserved by pending BUYs of `symbol`, which no filled position reflects yet.
+    """Notional of `symbol`'s BUYs that can still fill, which no filled position reflects yet.
 
-    The position-weight and symbol-concentration caps read only the filled position value, and the later
-    lifecycle fill does not re-check them, so successive approvals for one symbol would each get a full allowance."""
-    return sum(
-        (
-            Decimal(order["notional_usd"]) for order in pb_repo.list_order_intents(conn, book_id)
-            if order["side"] == ORDER_SIDE_BUY and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-            and order["symbol"] == symbol
-        ),
-        Decimal("0"),
-    )
+    The position-weight and symbol-concentration caps read only the filled position value, and neither the
+    later lifecycle fill nor a broker fill re-checks them, so successive approvals for one symbol would each get
+    a full allowance. A partly filled entry counts only its unfilled remainder; its filled shares are in the
+    position value already."""
+    return sum((order.notional_usd for order in unfilled_buys(conn, book_id) if order.symbol == symbol), Decimal("0"))
 
 
 def _sizing_risk_fraction(cfg: PaperBooksConfiguration) -> Decimal:
@@ -259,11 +260,7 @@ def _sizing_risk_fraction(cfg: PaperBooksConfiguration) -> Decimal:
 def _holds_or_awaits(conn, book_id: str, symbol: str) -> bool:
     if any(position["symbol"] == symbol for position in pb_repo.list_positions(conn, book_id, open_only=True)):
         return True
-    return any(
-        order["symbol"] == symbol and order["side"] == ORDER_SIDE_BUY
-        and order["status"] == INTENT_STATUS_PENDING_SUBMISSION
-        for order in pb_repo.list_order_intents(conn, book_id)
-    )
+    return any(order.symbol == symbol for order in unfilled_buys(conn, book_id))
 
 
 def _risk_state_fingerprint(conn, book_id: str) -> tuple:
@@ -299,7 +296,9 @@ def create_strategy_entry_intents(
     in the order given (the strategy's own ranking); `one_entry_per_symbol` creates nothing for a symbol
     the book already holds or has a pending BUY for; `resume_rebases_drawdown_peak` is passed to the
     daily risk state."""
-    book_id = validate_strategy_cycle_config(cfg, experiment_policy)
+    book_id = validate_strategy_cycle_config(
+        cfg, experiment_policy, strategy_ids=tuple(controls) if controls is not None else None,
+    )
     book_def = cfg.book(book_id)
     book = cash_ledger.open_book(
         conn, book_id=book_id, starting_cash_usd=book_def.starting_cash_usd, config_hash=cfg.config_hash, clock=clock,
@@ -515,10 +514,13 @@ def create_strategy_entry_intents(
                     conn, risk_decision_id=persisted_risk_id, book_id=book_id, controls=strategy_controls,
                     created_at=clock().isoformat(),
                 )
-                pb_repo.claim_execution_namespace(
-                    conn, book_id, intent.paper_order_intent_id, EXECUTION_NAMESPACE_LOCAL, clock(),
-                    "local_simulator", commit=False,
-                )
+                # A book with broker-held attached orders leaves the claim to the order manager, which claims
+                # the intent for external execution when it submits the entry; a local claim would refuse that.
+                if not cfg.uses_attached_orders(book_id):
+                    pb_repo.claim_execution_namespace(
+                        conn, book_id, intent.paper_order_intent_id, EXECUTION_NAMESPACE_LOCAL, clock(),
+                        "local_simulator", commit=False,
+                    )
                 pb_repo.save_order_intent(conn, intent, commit=False)
                 cash_ledger.reserve_for_order(
                     conn, book_id, intent.paper_order_intent_id, intent.notional_usd, clock(), commit=False,

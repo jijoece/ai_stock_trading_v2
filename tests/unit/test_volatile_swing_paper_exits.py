@@ -272,7 +272,8 @@ def test_there_is_no_profit_target_and_the_stop_never_trails(tmp_path):
     paper.start()
     paper.run_until_flat(len(path))
     seen = [d["decision"] for index in (2, 3, 4, 5) for d in paper.reports[index]["lifecycle"]["exit_decisions"]]
-    assert seen == ["HOLD"] * 4
+    # Nothing exits on sessions 2-5; session 5's close records that the time stop sells at session 6's open.
+    assert seen == ["HOLD"] * 3 + ["TIME_STOP_PENDING"]
     assert paper.exit_decision()["reasons"][0] == "MAXIMUM_HOLDING_PERIOD"
     _, sell = _backtest(signal, source, len(path))
     assert (sell.market_date, sell.exit_reason) == (_day(6), "MAXIMUM_HOLDING_PERIOD")

@@ -381,7 +381,7 @@ SNAPSHOT=data/forward/volatile-swing-$DAY.snapshot.json
 python -m trading_research.cli volatile-swing-candidates --as-of "$DAY" \
   --assets-csv data/alpaca-assets.csv --earnings-csv data/volatile-swing-earnings.csv \
   --data-source alpaca --snapshot "$SNAPSHOT"
-# stage 5 only
+# stage 5 and later (at stages 6-7 it creates the entries the attached `submit` pass sends)
 python -m trading_research.cli volatile-swing-paper-cycle --as-of "$DAY" \
   --data-source alpaca --snapshot "$SNAPSHOT"
 ```
@@ -450,18 +450,35 @@ paper orders, change stages or activate a schedule.
 The order manager is `paper_books/attached_order_manager.py`; it ships disabled
 (`external_broker.attached_orders.enabled: false` in `config/paper_books.volatile_swing.yaml`).
 
-> **Not yet wired (do not enable stage 6 yet).** Broker fills are recorded in
-> `paper_external_broker_fills` but not yet applied to the local book ledger, so the
-> local signal exit and 5-session time stop do not see broker-held positions, and the
-> local cash and drawdown breaker do not follow broker fills. There is also no CLI or
-> scheduled entry for the manager's submit, manage, exit and reconcile passes yet, and
-> nothing turns the local signal exit or time stop into a broker exit request. While
-> `external_broker` is enabled for the book, the local lifecycle neither fills nor expires
-> its pending entry intents: it queues them for external submission and leaves them
-> pending. Enable stage 6 only after these land and this note is removed. The manager
-> enforces this: while `LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE` is `False` in
-> `attached_order_manager.py`, its gate refuses every broker action whatever the
-> configuration says.
+How the local book follows the broker once the section is enabled:
+
+- **Fills.** Each broker fill of an entry's orders is recorded for the soak report and, in
+  the same write, applied to the local ledger at the broker's price: the entry BUY opens
+  the position and settles cash, and every stop, exit or corrective SELL closes it. The
+  rest of the entry's cash reservation is released once its BUY can fill no more. A SELL
+  the ledger cannot cover (its BUY was never applied) is not recorded; it raises a critical
+  `LEDGER_POSITION_MISMATCH` and entries halt. The local drawdown and daily-loss breakers
+  value this ledger.
+- **Entries.** `volatile-swing-paper-cycle` still turns signals into pending intents, but
+  the lifecycle neither fills them nor queues them for the manual flow. The `submit` pass
+  sends them as OTO GTC orders before the next open. An intent not submitted by the next
+  lifecycle run can no longer be, so it expires and its cash is released.
+- **Exits.** The broker's GTC stop owns the stop exit; the lifecycle records the stop
+  decision and sells nothing. A signal exit, the 5-session time stop or a manual exit
+  request is recorded as an exit decision. The backtest sells a signal exit or time stop at
+  the open after the close that decided it, so that close records `SIGNAL_EXIT_PENDING` or
+  `TIME_STOP_PENDING`, and the next session's `exits` pass sells at that open. The pass
+  turns the newest such decision since the entry's fill into one A4 option 2 exit (cancel
+  the stop, confirm, sell, confirm); a later `EXIT_SIGNAL` or `EXIT_MAX_HOLDING_PERIOD`
+  still counts if a pass was missed. Each
+  decision starts at most one attempt: a failed exit (stop re-placed, critical alert) is
+  retried only by the next session's decision.
+- **Manual flow.** `external-paper-preview` and `external-paper-submit` refuse this book
+  (`ATTACHED_BOOK_MANUAL_ORDER_REFUSED`): a manual DAY order would have no broker stop, or
+  would sell shares a resting stop also covers.
+- **Code-level kill.** `LOCAL_LEDGER_FILL_BRIDGE_AVAILABLE` in `attached_order_manager.py`
+  set to `False` closes the manager's gate for every broker action whatever the
+  configuration says.
 
 ### 1. The overnight GTC gate (once, before anything else)
 
@@ -506,6 +523,11 @@ mismatch for the book's reconciliation, so flatten before enabling stage 6.
 
 ### 2. Enable the attached-order section
 
+Start stage 6 with the book flat: no open position and no pending entry left from stage 5. A
+local simulated position has no broker order behind it, so the `exits` pass never sells it
+and reconciliation reports it as a `POSITION_MISMATCH` (the ledger holds what the broker
+does not), which halts new entries.
+
 In reviewed changes, after the evidence is committed:
 
 - `config/paper_books.volatile_swing.yaml`: `external_broker.enabled: true`,
@@ -543,9 +565,26 @@ The manager also refuses without a current recurring-scheduler activation record
 loading a cron or launchd job is separate and also yours; see
 [Scheduling](#scheduling-text-only-you-install-and-activate-it). The D17 day is: scan after
 the close (`volatile-swing-candidates`, `volatile-swing-paper-cycle`), submit the next
-session's OTO entries before 09:30 ET, then during the session run the management pass
-(validity-window cancels, stop coverage after each fill, signal and time exits by A4
-option 2) and the reconciliation pass.
+session's OTO entries before 09:30 ET, then during the session run the exit pass, the
+management pass (validity-window cancels, stop coverage after each fill, exits in progress,
+GTC stop refreshes) and the reconciliation pass. Each pass talks to Alpaca paper through the
+isolated paper runtime with your `ALPACA_*` paper credentials, checks the manager's gate
+before starting the runtime, and needs `--confirm-paper-orders`:
+
+```bash
+export RESEARCH_DATABASE_PATH=data/volatile-swing-paper.sqlite3
+# before 09:30 ET: the OTO GTC entries for today's session
+python -m trading_research.cli volatile-swing-attached submit --operator YOUR_NAME --confirm-paper-orders
+# after 09:30 ET: exits from last night's decisions, then management and reconciliation
+python -m trading_research.cli volatile-swing-attached exits --operator YOUR_NAME --confirm-paper-orders
+python -m trading_research.cli volatile-swing-attached manage --operator YOUR_NAME --confirm-paper-orders
+python -m trading_research.cli volatile-swing-attached reconcile --operator YOUR_NAME --confirm-paper-orders
+```
+
+Run `manage` again during the session (for example every 15 minutes) so stop coverage is
+checked soon after each fill and an exit SELL left unfilled past
+`exit_fill_timeout_seconds` is cancelled and its stop re-placed. Run `reconcile` at least
+once after the close. Every pass prints JSON and exits 2 on a refusal or error.
 
 ### 4. Reconciliation, kill switch and breaker
 
