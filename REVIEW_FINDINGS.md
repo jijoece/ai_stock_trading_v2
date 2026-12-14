@@ -4,53 +4,33 @@
 
 - Repository: `/Users/jijopaul/workspace/ai_stock_trading_v2`
 - Branch: `volatile-swing-v2`
-- Reviewed HEAD: `3b6827ba1544dc70a666252f0852d36d3c64bc8a`
-- Subject: Build volatile-swing v2 research tooling (R0-R6, backtest only)
-- Claude commits reviewed: 3b6827ba1544dc70a666252f0852d36d3c64bc8a
+- Reviewed HEAD: `1c4a229adce1f315c55b9cfd602ef8ceb297bcf3`
+- Subject: Record fixes for the volatile-swing v2 review findings
+- Claude commits reviewed: 3b6827ba1544dc70a666252f0852d36d3c64bc8a,19c1db79a1c0c45c75b01b8fc5106ed9d3b12cad,1c4a229adce1f315c55b9cfd602ef8ceb297bcf3
 - Review scope: INCREMENTAL
-- Fix round: 0
+- Fix round: 1
 - Trigger: local Git `post-commit`
 - Review status: FIXES_APPLIED_PENDING_REVIEW
 - Highest priority: P2
 - Finding count: 0
-- Fix commit: `19c1db79a1c0c45c75b01b8fc5106ed9d3b12cad`
+- Fix commit: `988cdac8b31c5f1d8e4551a8df932993927a2886`
 
 ## Findings
 
-### [P2] Investigate: SIC refresh treats empty SIC values as complete
+### [P2] Investigate: v2 applies the raw snapshot to dollar-volume eligibility, not only the price floor
 
 Commit: `3b6827ba1544dc70a666252f0852d36d3c64bc8a`
 
-Location: `src/trading_research/evidence_providers/sec_earnings_dates.py:90`
+Location: `src/trading_research/backtesting/volatile_swing_v2.py:382-388,418-420`
 
-Concern: Verify whether `require_sic=True` is intended to refetch files whose SIC field is present but empty.
+Concern: Verify whether V7 intends the raw snapshot to affect only the `$10` price floor. The current v2 screen passes raw bars as `price_bars_by_symbol`, which controls both price and dollar-volume gates.
 
-Evidence: The fetcher writes `"sic": ""` when SEC provides no SIC, but `_is_done()` only checks whether `"sic"` exists. Such files are therefore treated as complete and never refetched; `write_sic_csv()` then omits them.
+Evidence: `screen_universe()` documents `price_bars_by_symbol` as the basis for both price and dollar volume, while `raw_closes` is the V7-specific price-floor-only override. The v2 market loader stores raw snapshot bars in `price_bars`, and `_Market.screen()` passes them directly as `price_bars_by_symbol`; it never supplies `raw_closes`.
 
-Potential impact if confirmed: Sector coverage can remain incomplete despite the runbook promising SIC enrichment, excluding symbols from `sector_reversal` and biasing research results.
+Potential impact if confirmed: Historical split/reverse-split adjustments can change the 20-session dollar-volume calculation and therefore universe membership, contaminating the pre-registered v2 selection results and their reproducibility against the stated V7 measurement rules.
 
-Investigation and conditional remediation: Verify this against the current code and expected SEC payload behavior first. If confirmed, treat empty or invalid SIC values as incomplete, fix the completion check, and add regression coverage. If disproved or already fixed, document the evidence and leave the code unchanged.
+Investigation and conditional remediation: Verify this against the current plan and intended price-basis contract first. If confirmed, preserve the adjusted bars for dollar-volume calculations while supplying raw closes only for the price-floor check, and add regression coverage with a split-adjusted/raw fixture. If disproved or already fixed, document the evidence and leave the code unchanged.
 
-Validation: Add a test with an existing raw file containing `sic: ""` and assert `require_sic=True` performs a refresh.
+Validation: `git diff --check ce574b424712032804ff7e4025a738b93e475b66..1c4a229adce1f315c55b9cfd602ef8ceb297bcf3` passed. Reviewed all three commits and relevant current code/tests/docs. No tests were run because the environment is read-only and pytest would require temporary/cache writes.
 
-### [P2] Investigate: duplicate peer returns can cause the sector-relative median to exclude the wrong stock
-
-Commit: `3b6827ba1544dc70a666252f0852d36d3c64bc8a`
-
-Location: `src/trading_research/strategies/sector_reversal.py:193-197`
-
-Concern: Verify the peer-exclusion logic when multiple liquid stocks have identical returns.
-
-Evidence: `bisect_left(group, value)` identifies only the first occurrence of a duplicated return. For a later symbol with the same return, the calculation removes another stock’s value while retaining the current stock’s own value.
-
-Potential impact if confirmed: Relative returns, bottom-decile selection, and recovery-exit flags can be wrong for tied returns, changing entries and exits in the backtest.
-
-Investigation and conditional remediation: Verify this against the current code first with duplicate-return fixtures. If confirmed, exclude the current symbol by identity rather than value and add regression coverage. If disproved or already fixed, document the evidence and leave the code unchanged.
-
-Validation: Targeted pytest collection was blocked by the environment’s lack of a usable temporary directory. `git diff --check` found trailing whitespace in `REVIEW_FINDINGS.md`; this style issue is not reported as a finding. No files were modified; no broker, credentialed, model, scheduler, or order actions were performed.
-
-## Fix Resolution
-
-- SIC refresh (confirmed, fixed in `19c1db7`): `_is_done()` now requires a non-empty digit-string SIC when `require_sic=True`; files with a missing, empty, or invalid SIC are refetched. Regression: `tests/unit/test_sec_cik_lookup.py::test_sic_out_refetches_files_saved_with_an_empty_or_invalid_sic`.
-- Tied peer returns (disproved, code unchanged): the peer list is sorted, so removing any one copy of a value equal to the stock's own return leaves the same multiset and the same median. Regression pinning this: `tests/unit/test_sector_reversal.py::test_tied_returns_exclude_exactly_one_copy_of_the_stock_itself`.
-- Validation: `nox -s tests -- tests/unit/test_sec_cik_lookup.py tests/unit/test_sector_reversal.py` (50 passed); `nox -s ci` (tests 5385 passed / 213 skipped, paper_tests 267 passed, safety_typecheck 0 errors, migration_smoke OK).
+Resolution (`988cdac8b31c5f1d8e4551a8df932993927a2886`): not confirmed; code unchanged. Commit `c80723f` (PR 47 review) made the screen read both dollar thresholds, the `$10` close and the 20-session dollar volume, on unadjusted bars, i.e. what each session actually traded. The `volatile_universe` "Price basis" docstring states this rule, and the v1 report, Step 7 and forward candidates follow it. V7 (plan rows 44 and 61) only fixes the look-ahead in the price floor, which the raw bars already do, and it keeps only indicators, ATR and fills on split-adjusted bars. Reading dollar volume from adjusted bars would reopen the PR 47 issue. A regression test (`test_the_v2_screen_reads_what_each_session_traded_for_the_price_floor_and_dollar_volume`) and a runbook note now pin the contract.
