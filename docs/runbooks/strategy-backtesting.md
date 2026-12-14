@@ -436,6 +436,9 @@ by SHA-256, is not rebuilt.
   Saved files without a SIC code are fetched again.
 - **Raw price floor (V7).** `volatile_swing_step7.py fetch`, `sweep` and `oos` accept `--raw-snapshot`
   to name the unadjusted snapshot (default `<name>.raw.json`). Reports state `price_floor_basis`.
+  The v2 sweep and holdout screen the `$10` floor and the 20-session dollar volume on those
+  unadjusted bars, the dollar thresholds on what each session traded (the screen's "Price basis"
+  rule since the PR 47 review); history, ATR, signals and fills keep the split-adjusted bars.
 - **Screening profile (V9).** `config/screening.volatile_swing_v2.yaml` disables the price and
   volatility caps (null). `sweep` and `oos` take it as `--screening-config`; `oos` must use the same
   profile as the sweep it was frozen from.

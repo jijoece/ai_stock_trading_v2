@@ -579,3 +579,50 @@ def test_a_signal_s_entry_order_overrides_the_configuration_and_is_hashed_only_w
     assert market.backtest_run_id != limit.backtest_run_id
     with pytest.raises(BacktestError):
         replace(signal, entry_order="market")
+
+
+# ---- the universe screen's price basis (V7 and the v1 "Price basis" contract) -------------------
+
+def _flat_bars(symbol: str, days: list[date], *, close: str, volume: int) -> tuple[HistoricalBar, ...]:
+    c = D(close)
+    return tuple(
+        HistoricalBar(
+            symbol=symbol, session_date=day, open=c, high=c * D("1.05"), low=c * D("0.95"), close=c,
+            volume=volume, available_at=regular_session_close(day), source_id="t",
+        )
+        for day in days
+    )
+
+
+def _price_basis_market(adjusted, raw, days: list[date]) -> v2._Market:
+    assets = {s: v2.AssetMeta(symbol=s, name=f"{s} Corp Common Stock", exchange="NASDAQ", status="active",
+                              asset_class="us_equity") for s in adjusted}
+    return v2._Market(
+        start=days[-5], end=days[-1], benchmark="SPY", initial_cash=D("100000"), provider=None, bars=adjusted,
+        stock_bars=adjusted, price_bars=raw, asset_meta=assets, earnings={}, covered=frozenset(), sectors=None,
+        bindings={}, snapshot_hash="h", snapshot_end=days[-1], price_floor_basis="raw",
+    )
+
+
+def test_the_v2_screen_reads_what_each_session_traded_for_the_price_floor_and_dollar_volume():
+    days = _sessions(date(2022, 1, 3), date(2023, 1, 31))
+    adjusted = {
+        "OKAY": _flat_bars("OKAY", days, close="50", volume=1_000_000),
+        # A later 1:10 reverse split: traded at $2 (adjusted $20). The floor must read the $2.
+        "RVRS": _flat_bars("RVRS", days, close="20", volume=2_000_000),
+        # A later 10:1 split: traded at $50 (adjusted $5). The floor must read the $50.
+        "FWRD": _flat_bars("FWRD", days, close="5", volume=10_000_000),
+        # Adjusted dollar volume clears $25M; what the sessions traded ($5M) does not.
+        "THIN": _flat_bars("THIN", days, close="50", volume=1_000_000),
+    }
+    raw = {
+        "OKAY": adjusted["OKAY"],
+        "RVRS": _flat_bars("RVRS", days, close="2", volume=20_000_000),
+        "FWRD": _flat_bars("FWRD", days, close="50", volume=1_000_000),
+        "THIN": _flat_bars("THIN", days, close="50", volume=100_000),
+    }
+    screen = _price_basis_market(adjusted, raw, days).screen("none")
+    assert set(screen) == set(days[-5:])
+    for result in screen.values():
+        assert set(result.eligible) == {"OKAY", "FWRD"}
+        assert result.exclusions == {"RVRS": ("price_below_minimum",), "THIN": ("dollar_volume_below_minimum",)}
