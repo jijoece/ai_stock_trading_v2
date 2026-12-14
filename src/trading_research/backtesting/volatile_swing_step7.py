@@ -70,6 +70,7 @@ from .volatile_swing_report import (
     DEFAULT_RANDOM_SEED,
     PRICE_BASIS_ADJUSTMENT,
     price_basis_snapshot_path,
+    price_floor_basis,
     _trading_sessions,
     render_json,
     render_markdown,
@@ -81,6 +82,8 @@ from .volatile_universe import asset_exclusions, load_asset_meta, screen_univers
 STRATEGY_KEY = "volatile_swing"
 FROZEN_SCHEMA = "volatile-swing-frozen-parameters/v1"
 LEDGER_SCHEMA = "volatile-swing-oos-ledger/v1"
+# The run-once ledger is shared behind a strategy key; `volatile_swing_v2` is the v2 holdout.
+LEDGER_SCHEMAS = {STRATEGY_KEY: LEDGER_SCHEMA, "volatile_swing_v2": "volatile-swing-v2-holdout-ledger/v1"}
 TUNING_SCHEMA = "volatile-swing-tuning/v1"
 
 # Plan section 5: in-sample 2018-01-01..2023-12-31; out-of-sample 2024-01-01 .. the freeze date.
@@ -173,7 +176,7 @@ def _iso_pair(window: tuple[date, date]) -> list[str]:
 
 def build_tuning_summary(
     rows: Sequence[Mapping[str, Any]], *, bindings: Mapping[str, str], in_sample: tuple[date, date],
-    out_of_sample: tuple[date, date],
+    out_of_sample: tuple[date, date], price_floor_basis: str | None = None,
 ) -> dict:
     """Deterministic summary of one in-sample sweep. All ten results are always listed, in grid order."""
     by_id = {row["config_id"]: row for row in rows}
@@ -191,6 +194,7 @@ def build_tuning_summary(
     winners = select_winners(ordered)
     return {
         "schema": TUNING_SCHEMA,
+        **({} if price_floor_basis is None else {"price_floor_basis": price_floor_basis}),
         "strategy_id": STRATEGY_KEY,
         "split": "in_sample",
         "windows": {"in_sample": _iso_pair(in_sample), "out_of_sample": _iso_pair(out_of_sample)},
@@ -242,6 +246,7 @@ def tuning_markdown(summary: Mapping[str, Any]) -> str:
         f"- In-sample window: {windows['in_sample'][0]} to {windows['in_sample'][1]}",
         f"- Out-of-sample window to be frozen: {windows['out_of_sample'][0]} to {windows['out_of_sample'][1]}",
         *(f"- {key}: `{value}`" for key, value in summary["bindings"].items()),
+        *([f"- Price floor basis: {summary['price_floor_basis']}"] if "price_floor_basis" in summary else []),
         f"- Result: {summary['result']}",
         "",
         f"| Configuration | Setup | Trades | >= {summary['min_trades']} trades | Sharpe | Expectancy | Max DD | Total return | Run ID |",
@@ -369,13 +374,14 @@ def _check_in_sample(window: tuple[date, date]) -> None:
 def _load_snapshot(
     *, data_source: str, snapshot_path: Path | str | None, symbols: Sequence[str] | None, benchmark: str,
     start: date, end: date, env: Mapping[str, str] | None, now: datetime, delisted: Collection[str] = (),
+    raw_snapshot_path: Path | str | None = None,
 ):
     """Read the local snapshot and its unadjusted companion. Sweep and out-of-sample runs never fetch: an alpaca
     snapshot pair must already exist (the operator's `fetch` step creates both). `delisted` (the export's
     inactive symbols) are exempt from the last-session check, as in the fetch. Returns (split-adjusted snapshot,
     unadjusted snapshot for the universe screen's price rules, universe symbol names)."""
     path = Path(snapshot_path) if snapshot_path is not None else None
-    price_path = price_basis_snapshot_path(path)
+    price_path = Path(raw_snapshot_path) if raw_snapshot_path is not None else price_basis_snapshot_path(path)
     if (data_source == "alpaca" or symbols is None) and (path is None or not path.exists()):
         raise Step7Error("SNAPSHOT_MISSING", "the snapshot file does not exist; run the fetch step first")
     if data_source == "alpaca" and (price_path is None or not price_path.exists()):
@@ -396,6 +402,10 @@ def _load_snapshot(
     snapshot = acquire_snapshot(snapshot_path=path, adjustment="split", **common)
     price_snapshot = acquire_snapshot(snapshot_path=price_path, adjustment=PRICE_BASIS_ADJUSTMENT, **common)
     return snapshot, price_snapshot, names
+
+
+load_snapshot_pair = _load_snapshot  # shared with the v2 sweep and holdout
+WindowedProvider = _WindowedProvider
 
 
 def _bindings(
@@ -424,6 +434,7 @@ class SweepResult:
     rows: tuple[dict[str, Any], ...]
     bindings: dict[str, str]
     snapshot_end: date
+    price_floor_basis: str
 
 
 def run_in_sample_sweep(
@@ -432,6 +443,7 @@ def run_in_sample_sweep(
     earnings_csv_path: Path | str, symbols: Sequence[str] | None = None, benchmark: str = BENCHMARK,
     universe_options: Mapping[str, Any] | None = None, screening_config_path: Path | str | None = None,
     freeze_date: date | None = None, env: Mapping[str, str] | None = None, now: datetime | None = None, conn=None,
+    raw_snapshot_path: Path | str | None = None,
 ) -> SweepResult:
     """Run the ten pre-registered configurations over the in-sample window only.
 
@@ -449,7 +461,7 @@ def run_in_sample_sweep(
     snapshot, price_snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=in_start, end=in_end, env=env, now=now or datetime.now(timezone.utc),
-        delisted=early_end_exempt_symbols(asset_meta),
+        delisted=early_end_exempt_symbols(asset_meta), raw_snapshot_path=raw_snapshot_path,
     )
     for loaded in (snapshot, price_snapshot):
         if freeze_date is not None and loaded.end < freeze_date:
@@ -493,7 +505,10 @@ def run_in_sample_sweep(
         earnings_csv_path=earnings_csv_path, initial_cash=initial_cash, universe_options=options,
         screening_config_path=screening_config_path,
     )
-    return SweepResult(rows=tuple(rows), bindings=bindings, snapshot_end=snapshot.end)
+    return SweepResult(
+        rows=tuple(rows), bindings=bindings, snapshot_end=snapshot.end,
+        price_floor_basis=price_floor_basis(price_snapshot.adjustment),
+    )
 
 
 # -- frozen parameters ------------------------------------------------------------------------------------------
@@ -584,17 +599,30 @@ def load_frozen_parameters(path: Path | str, *, require_committed: bool = True) 
 # -- run-once ledger ---------------------------------------------------------------------------------------------
 
 
-def reserve_oos_run(frozen_path: Path, setup: str, entry: Mapping[str, Any]) -> None:
+def _ledger_schema(strategy_key: str) -> str:
+    try:
+        return LEDGER_SCHEMAS[strategy_key]
+    except KeyError:
+        raise Step7Error("INVALID_ARGUMENT", f"no run-once ledger for strategy {strategy_key!r}") from None
+
+
+def reserve_oos_run(
+    frozen_path: Path, setup: str, entry: Mapping[str, Any], *, strategy_key: str = STRATEGY_KEY,
+) -> None:
     """Claim a setup's single out-of-sample run. Refused for a committed setup (identical run or not) and for a
     pending one with a different run ID; only the identical interrupted run may complete."""
-    reserve_run(frozen_path, setup, entry, schema=LEDGER_SCHEMA, refuse_committed=True)
+    reserve_run(frozen_path, setup, entry, schema=_ledger_schema(strategy_key), refuse_committed=True)
 
 
-def commit_oos_run(frozen_path: Path, setup: str, entry: Mapping[str, Any]) -> None:
-    commit_run(frozen_path, setup, entry, schema=LEDGER_SCHEMA)
+def commit_oos_run(
+    frozen_path: Path, setup: str, entry: Mapping[str, Any], *, strategy_key: str = STRATEGY_KEY,
+) -> None:
+    commit_run(frozen_path, setup, entry, schema=_ledger_schema(strategy_key))
 
 
-def reserve_oos_runs(frozen_path: Path, entries: Mapping[str, Mapping[str, Any]]) -> tuple[str, ...]:
+def reserve_oos_runs(
+    frozen_path: Path, entries: Mapping[str, Mapping[str, Any]], *, strategy_key: str = STRATEGY_KEY,
+) -> tuple[str, ...]:
     """Claim every setup's single out-of-sample run in one locked step and return the setups still to commit.
 
     A setup with no entry is reserved. A pending entry with the identical run ID is an interrupted run and may
@@ -608,8 +636,9 @@ def reserve_oos_runs(frozen_path: Path, entries: Mapping[str, Mapping[str, Any]]
         run_id = entry.get("run_id")
         if not isinstance(run_id, str) or not run_id:
             raise Step7Error("OOS_LEDGER_INVALID", f"the out-of-sample reservation for {setup} needs a run_id")
+    schema = _ledger_schema(strategy_key)
     with ledger_lock(frozen_path):
-        doc = read_ledger(frozen_path, schema=LEDGER_SCHEMA)
+        doc = read_ledger(frozen_path, schema=schema)
         runs = doc["runs"]
         to_commit: list[str] = []
         for setup, entry in entries.items():
@@ -649,6 +678,7 @@ def run_out_of_sample(
     universe_options: Mapping[str, Any] | None = None, screening_config_path: Path | str | None = None,
     random_runs: int = DEFAULT_RANDOM_RUNS, random_seed: int = DEFAULT_RANDOM_SEED,
     env: Mapping[str, str] | None = None, now: datetime | None = None, conn=None,
+    raw_snapshot_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """The single out-of-sample run. Parameters and both windows come only from the committed frozen file; every
     input is checked against the frozen bindings before the ledger is touched, and every setup is reserved before
@@ -663,7 +693,7 @@ def run_out_of_sample(
     snapshot, price_snapshot, names = _load_snapshot(
         data_source=data_source, snapshot_path=snapshot_path, symbols=symbols, benchmark=benchmark,
         start=frozen.in_sample[0], end=oos_end, env=env, now=now or datetime.now(timezone.utc),
-        delisted=early_end_exempt_symbols(load_asset_meta(asset_meta_path)),
+        delisted=early_end_exempt_symbols(load_asset_meta(asset_meta_path)), raw_snapshot_path=raw_snapshot_path,
     )
     bindings = _bindings(
         base=base, snapshot=snapshot, price_snapshot=price_snapshot, names=names, asset_meta_path=asset_meta_path,
@@ -706,6 +736,7 @@ def run_out_of_sample(
         snapshot_path=snapshot_path, asset_meta_path=asset_meta_path, earnings_csv_path=earnings_csv_path,
         frozen_config_ids=config_ids, benchmark=benchmark, random_runs=random_runs, random_seed=random_seed,
         universe_options=options, screening_config_path=screening_config_path, env=env, now=now, conn=conn,
+        raw_snapshot_path=raw_snapshot_path,
     )
     directory = Path(report_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -759,11 +790,16 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
         p.add_argument("--strategy-config")
         p.add_argument("--initial-cash", type=Decimal, default=Decimal("100000"))
         p.add_argument("--data-source", choices=("alpaca", "fixture"), default="alpaca")
+        p.add_argument("--raw-snapshot", help="unadjusted snapshot (default: <snapshot stem>.raw<suffix>)")
+        p.add_argument("--screening-config", help="screening profile (default: config/screening.yaml)")
         universe(p)
 
     fetch = sub.add_parser("fetch", help="OPERATOR ONLY, credentialed: fetch the Alpaca daily-bar snapshot")
     fetch.add_argument("--assets-csv", required=True)
     fetch.add_argument("--snapshot", required=True)
+    fetch.add_argument(
+        "--raw-snapshot", help="where the adjustment=raw snapshot goes (default: <snapshot stem>.raw<suffix>)",
+    )
     fetch.add_argument("--start", type=date.fromisoformat, default=IN_SAMPLE_START)
     fetch.add_argument("--freeze-date", type=date.fromisoformat, required=True)
     fetch.add_argument("--benchmark", default=BENCHMARK)
@@ -809,8 +845,11 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             return 0
         if args.command == "fetch":
             snapshot_path = Path(args.snapshot)
-            price_path = price_basis_snapshot_path(snapshot_path)
+            price_path = (Path(args.raw_snapshot) if args.raw_snapshot
+                          else price_basis_snapshot_path(snapshot_path))
             assert price_path is not None
+            if price_path.resolve() == snapshot_path.resolve():
+                return _err("INVALID_ARGUMENT", "--raw-snapshot must differ from --snapshot")
             for target in (snapshot_path, price_path):
                 if target.exists():
                     return _err("SNAPSHOT_EXISTS", f"{target} already exists; fetch never overwrites a snapshot")
@@ -841,6 +880,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             strategy_config_path=args.strategy_config, initial_cash=args.initial_cash,
             data_source=args.data_source, snapshot_path=args.snapshot, asset_meta_path=args.assets_csv,
             earnings_csv_path=args.earnings_csv, universe_options=_universe_from(args), env=env,
+            raw_snapshot_path=args.raw_snapshot, screening_config_path=args.screening_config,
         )
         if args.command == "sweep":
             if args.freeze_date < OOS_START:
@@ -849,7 +889,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
             result = run_in_sample_sweep(in_sample=in_sample, freeze_date=args.freeze_date, **common)
             summary = build_tuning_summary(
                 result.rows, bindings=result.bindings, in_sample=in_sample,
-                out_of_sample=(OOS_START, args.freeze_date),
+                out_of_sample=(OOS_START, args.freeze_date), price_floor_basis=result.price_floor_basis,
             )
             outputs = write_tuning_outputs(summary, args.report_dir)
             print(json.dumps({**summary, "outputs": outputs}, indent=2, sort_keys=True))

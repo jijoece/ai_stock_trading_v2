@@ -53,6 +53,14 @@ strategy_controls:
   # or the global stage is an operator change; the committed value stays `backtest`.
   volatile_swing:
     mode: backtest
+  # Research-only (docs/volatile-swing-v2-research-plan.md, candidate C1; unvalidated). The loader refuses
+  # any mode but `backtest`.
+  trend_pullback:
+    mode: backtest
+  # Research-only (docs/volatile-swing-v2-research-plan.md, candidate C2; unvalidated). The loader refuses
+  # any mode but `backtest`.
+  sector_reversal:
+    mode: backtest
 
 momentum_breakout:
   enabled: true
@@ -184,4 +192,47 @@ volatile_swing:
   slippage_bps: 10  # per side
   stop_slippage_multiplier: 2
   enabled_setups: [A, B]
+
+# Trend-filtered pullback research strategy (docs/volatile-swing-v2-research-plan.md section 4, C1;
+# UNVALIDATED). Entry: RSI(2) below rsi2_entry, close above the trend SMA, fast SMA above the trend SMA.
+# `atr_screen` (top20 | none) and `entry_order` (limit_at_signal_close | next_open) are the only values the
+# four pre-registered variants change; the sweep sets them per variant.
+trend_pullback:
+  enabled: true
+  rsi2_entry: 10
+  trend_sma_days: 200
+  fast_sma_days: 50
+  exit_sma_days: 5
+  atr_period: 14
+  atr_stop_multiple: 3
+  maximum_holding_days: 5
+  risk_fraction: 0.0075
+  max_open_positions: 6
+  max_symbol_equity_fraction: 0.10
+  slippage_bps: 10  # per side
+  stop_slippage_multiplier: 2
+  atr_screen: top20
+  entry_order: limit_at_signal_close
+
+# Sector-relative reversal research strategy (docs/volatile-swing-v2-research-plan.md section 4, C2;
+# UNVALIDATED). Entry: bottom fraction of the sector-relative return (own lookback return minus the median of
+# its same-sector liquidity-eligible peers), own return below 0, close above the trend SMA. `atr_screen`
+# (top20 | none) and `entry_order` (limit_at_signal_close | next_open) are the only values the four
+# pre-registered variants change; the sweep sets them per variant.
+sector_reversal:
+  enabled: true
+  lookback_days: 5
+  min_peers: 10
+  bottom_fraction: 0.10
+  trend_sma_days: 200
+  atr_period: 14
+  atr_stop_multiple: 3
+  maximum_holding_days: 5
+  risk_fraction: 0.0075
+  max_open_positions: 6
+  max_symbol_equity_fraction: 0.10
+  slippage_bps: 10  # per side
+  stop_slippage_multiplier: 2
+  atr_screen: top20
+  entry_order: limit_at_signal_close
 

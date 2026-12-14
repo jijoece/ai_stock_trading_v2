@@ -8,3 +8,5 @@
 # terms limit redistribution, so they stay local. Refetch with
 # `backtest-strategy --data-source alpaca --snapshot <path>`.
 *.snapshot.json
+# The unadjusted companion a volatile-swing fetch writes beside a snapshot.
+*.snapshot.raw.json

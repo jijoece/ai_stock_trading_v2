@@ -55,16 +55,19 @@ def not_evaluated_gates(config: ScreeningConfig) -> tuple[str, ...]:
 
 
 def describe_profile(config: ScreeningConfig) -> dict:
-    """Deterministic description for the run identity and the report header."""
+    """Deterministic description for the run identity and the report header. A gate the configuration
+    disables (null threshold) is listed under `disabled`, a key present only when there is one."""
+    disabled = [gate for gate in EVALUATED_GATES if getattr(config, gate) is None]
     return {
         "profile": PROFILE_ID,
         "source_config_hash": config.config_hash,
         "source_config_version": config.version,
         "evaluated": [
             {"gate": gate, "status": "EVALUATED", "threshold": getattr(config, gate), "definition": _DEFINITIONS[gate]}
-            for gate in EVALUATED_GATES
+            for gate in EVALUATED_GATES if gate not in disabled
         ],
         "not_evaluated": [{"gate": gate, "status": "NOT_EVALUATED"} for gate in not_evaluated_gates(config)],
+        **({"disabled": [{"gate": gate, "status": "disabled"} for gate in disabled]} if disabled else {}),
     }
 
 
@@ -88,11 +91,12 @@ def backtest_screening_result(
     gates: list[GateResult] = []
 
     price = float(known[-1].close) if known else None
-    gates.append(_gate(
-        "max_share_price", price is not None and price <= config.max_share_price,
-        config.max_share_price, price,
-        "price unknown" if price is None else f"price {price} vs cap {config.max_share_price}", stamp,
-    ))
+    if config.max_share_price is not None:
+        gates.append(_gate(
+            "max_share_price", price is not None and price <= config.max_share_price,
+            config.max_share_price, price,
+            "price unknown" if price is None else f"price {price} vs cap {config.max_share_price}", stamp,
+        ))
 
     dollar_volume = None
     if len(known) >= DOLLAR_VOLUME_WINDOW:
@@ -110,12 +114,13 @@ def backtest_screening_result(
     if len(known) >= VOLATILITY_WINDOW + 1:
         closes = [float(bar.close) for bar in known[-(VOLATILITY_WINDOW + 1):]]
         volatility = pstdev([closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))])
-    gates.append(_gate(
-        "max_realized_volatility", volatility is not None and volatility <= config.max_realized_volatility,
-        config.max_realized_volatility, volatility,
-        "realized volatility unknown" if volatility is None
-        else f"realized volatility {volatility:.2%} vs cap {config.max_realized_volatility:.2%}", stamp,
-    ))
+    if config.max_realized_volatility is not None:
+        gates.append(_gate(
+            "max_realized_volatility", volatility is not None and volatility <= config.max_realized_volatility,
+            config.max_realized_volatility, volatility,
+            "realized volatility unknown" if volatility is None
+            else f"realized volatility {volatility:.2%} vs cap {config.max_realized_volatility:.2%}", stamp,
+        ))
 
     age = (now - known[-1].available_at).total_seconds() if known else None
     gates.append(_gate(

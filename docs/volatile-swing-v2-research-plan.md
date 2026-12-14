@@ -2,7 +2,9 @@
 
 **Status:** Accepted (2026-12-03). Decisions V1–V9 adopt the recommendations
 (section 3). Ready for implementation with the `implement-large-feature`
-runner (section 9). Nothing is implemented yet.
+runner (section 9).
+**Implementation status (2026-12-13):** the R0–R6 software is done; every operator run is pending
+([runbook](runbooks/strategy-backtesting.md)), so there is no research result yet.
 **Stage:** Research only. Every new candidate starts at `mode: backtest`.
 **Source:** An external research review dated 2026-12-03 (not committed). It
 ranks five candidate strategy families and asks for data repair and stricter

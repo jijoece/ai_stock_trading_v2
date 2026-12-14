@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal, localcontext
@@ -38,7 +38,15 @@ from .alpaca_history import warmup_start
 from .configuration import BacktestConfiguration
 from .data_provider import FixtureHistoricalDataProvider, HistoricalDataProvider
 from .engine import run_backtest
-from .models import BacktestError, BacktestFill, BacktestResult, EntrySignal, HistoricalBar, SignalExitRule
+from .models import (
+    SIGNAL_EXIT_FLAGGED_SESSION,
+    BacktestError,
+    BacktestFill,
+    BacktestResult,
+    EntrySignal,
+    HistoricalBar,
+    SignalExitRule,
+)
 from .volatile_universe import (
     ATR_WINDOW_BARS,
     AssetMeta,
@@ -341,8 +349,16 @@ def random_entry_baseline(
     strategy_config: VolatileSwingConfig,
     setup: str = "A",
     history_start: date | None = None,
+    eligible: Callable[[date, str], bool] | None = None,
+    signal_exit_flags: Mapping[str, Collection[date]] | None = None,
 ) -> dict[str, Any]:
     """`runs` seeded random-entry backtests at the strategy's own rate.
+
+    `eligible(session, symbol)`, when given, further restricts the names drawn for a session to those it
+    accepts (e.g. `trend_pullback.trend_qualified_predicate`); None draws from the whole screen.
+
+    `signal_exit_flags`, when given, replaces the setup's signal exit with the flagged-session exit those
+    sessions decide (e.g. `sector_reversal.sector_reversal_exit_flags`); the stop is still the setup's.
 
     `strategy_signal_counts[session]` is how many entries the strategy generated after that session's
     close; each run enters that many distinct names drawn from the universe screen for the same session
@@ -373,6 +389,16 @@ def random_entry_baseline(
         day for day, count in strategy_signal_counts.items()
         if count > 0 and day in universe and config.start_date <= day <= config.end_date
     )
+    qualified: dict[date, tuple[str, ...]] = {
+        day: tuple(
+            s for s in universe[day].eligible
+            if s in positions and day in positions[s] and (eligible is None or eligible(day, s))
+        )
+        for day in sessions
+    }
+    flagged_exit = (
+        None if signal_exit_flags is None else SignalExitRule(kind=SIGNAL_EXIT_FLAGGED_SESSION)
+    )
     sharpes: list[Decimal] = []
     expectancies: list[Decimal] = []
     trade_counts: list[int] = []
@@ -382,10 +408,7 @@ def random_entry_baseline(
         run_seed = derive_run_seed(seed, run_index)
         entries: list[EntrySignal] = []
         for session in sessions:
-            candidates = sorted(
-                (s for s in universe[session].eligible if s in positions and session in positions[s]),
-                key=lambda s: _pick_key(run_seed, session, s),
-            )
+            candidates = sorted(qualified[session], key=lambda s: _pick_key(run_seed, session, s))
             taken = 0
             for symbol in candidates:
                 if taken >= strategy_signal_counts[session]:
@@ -399,13 +422,15 @@ def random_entry_baseline(
                     signal_id=f"random-{run_seed:016x}-{session.isoformat()}-{symbol}", symbol=symbol,
                     generated_after_session=session, limit_price=entry.limit, quantity_hint=DEFAULT_QUANTITY_HINT,
                     initial_stop_reference=entry.stop, target_reference=None,
-                    maximum_holding_sessions=strategy_config.maximum_holding_days, signal_exit=entry.signal_exit,
+                    maximum_holding_sessions=strategy_config.maximum_holding_days,
+                    signal_exit=entry.signal_exit if flagged_exit is None else flagged_exit,
                     entry_priority=taken,
                 ))
                 taken += 1
         result = run_backtest(
             configuration=run_config, data_provider=provider, signals=tuple(entries),
             strategy_id="volatile_swing_random_entry", history_start=warm_start,
+            signal_exit_flags=signal_exit_flags,
         )
         metrics = compute_strategy_metrics(result, tuple(entries))
         run_ids.append(result.backtest_run_id)

@@ -67,6 +67,20 @@ def test_fetch_refuses_when_the_unadjusted_companion_already_exists(tmp_path, mo
     assert not (tmp_path / "s.json").exists()
 
 
+def test_fetch_raw_snapshot_overrides_where_the_unadjusted_snapshot_goes(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(step7, "load_asset_meta", lambda path: {})
+    monkeypatch.setattr(step7, "candidate_symbols", lambda meta: ("AAA",))
+    monkeypatch.setattr(step7, "acquire_snapshot", lambda **kw: calls.append(kw) or _Snapshot())
+    target, raw = tmp_path / "s.json", tmp_path / "elsewhere.json"
+    argv = ["fetch", "--assets-csv", "a.csv", "--snapshot", str(target), "--freeze-date", "2026-11-27"]
+    assert step7.main(argv + ["--raw-snapshot", str(raw)]) == 0
+    assert [(c["snapshot_path"], c["adjustment"]) for c in calls] == [(target, "split"), (raw, "raw")]
+    assert json.loads(capsys.readouterr().out)["price_snapshot"] == str(raw)
+    assert step7.main(argv + ["--raw-snapshot", str(target)]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "INVALID_ARGUMENT" and len(calls) == 2
+
+
 class _Stop(Exception):
     pass
 

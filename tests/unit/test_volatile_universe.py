@@ -249,6 +249,47 @@ def test_a_missing_unadjusted_bar_excludes_fail_closed():
     assert screen_session(LAST, adjusted, assets, price_bars_by_symbol=raw).exclusions["GAP"] == (vu.REASON_NO_BAR,)
 
 
+# -- raw-close price floor (v2 plan V7): raw_closes moves the price rule only ---------------------
+
+
+def _raw_closes(data):
+    return {s: {b.session_date: b.close for b in series} for s, series in data.items()}
+
+
+def test_raw_close_floor_admits_a_split_stock_adjusted_below_ten_dollars():
+    raw, adjusted, assets = _split_case("FWRD", raw_close="50", raw_volume=1_000_000, factor="10")  # adjusted $5
+    assert screen_session(LAST, adjusted, assets).exclusions["FWRD"] == (vu.REASON_PRICE,)
+    assert "FWRD" in screen_session(LAST, adjusted, assets, raw_closes=_raw_closes(raw)).ranks
+
+
+def test_raw_close_floor_excludes_a_split_stock_adjusted_above_ten_dollars():
+    raw, adjusted, assets = _split_case("RVRS", raw_close="2", raw_volume=20_000_000, factor="0.1")  # adjusted $20
+    assert "RVRS" in screen_session(LAST, adjusted, assets).ranks
+    result = screen_session(LAST, adjusted, assets, raw_closes=_raw_closes(raw))
+    assert result.exclusions["RVRS"] == (vu.REASON_PRICE,)
+
+
+def test_raw_close_floor_leaves_dollar_volume_and_volatility_on_the_screened_bars():
+    raw, adjusted, assets = _split_case("SPLT", raw_close="50", raw_volume=1_000_000, factor="10")
+    baseline = screen_session(LAST, adjusted, assets, min_price=Decimal("1"))
+    closes = _raw_closes(raw)
+    closes["SPLT"] = {day: Decimal("999") for day in closes["SPLT"]}  # any value above the floor
+    assert screen_session(LAST, adjusted, assets, min_price=Decimal("1"), raw_closes=closes) == baseline
+    assert screen_session(LAST, adjusted, assets, raw_closes=None) == screen_session(LAST, adjusted, assets)
+
+
+def test_a_missing_raw_close_for_the_session_is_no_bar():
+    raw, adjusted, assets = _split_case("GAP", raw_close="50", raw_volume=1_000_000, factor="1")
+    closes = _raw_closes(raw)
+    del closes["GAP"][LAST]
+    sessions = DAYS[HISTORY - 2:HISTORY]
+    results = screen_universe(sessions, adjusted, assets, raw_closes=closes)
+    assert results[LAST].exclusions["GAP"] == (vu.REASON_NO_BAR,)
+    assert "GAP" in results[DAYS[HISTORY - 2]].ranks
+    del closes["GAP"]
+    assert screen_session(LAST, adjusted, assets, raw_closes=closes).exclusions["GAP"] == (vu.REASON_NO_BAR,)
+
+
 def test_multiple_failures_list_every_reason_in_stable_order():
     data, assets = universe({"AAA": "0.010", "BBB": "0.020"})
     data["BAD"] = bars("BAD", pad="0.05", close="5", volume=10, days=DAYS[HISTORY - 30:], count=30)

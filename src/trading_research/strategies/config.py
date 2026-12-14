@@ -18,6 +18,7 @@ from typing import Any
 
 import yaml
 
+from ..backtesting.configuration import ENTRY_ORDERS
 from ..hashing import hash_config
 from .controls import (
     BACKTEST_ONLY_STRATEGY_IDS,
@@ -176,6 +177,118 @@ class VolatileSwingConfig:
             )
 
 
+TREND_PULLBACK_ATR_SCREENS = ("top20", "none")
+
+
+@dataclass(frozen=True)
+class TrendPullbackConfig:
+    """`trend_pullback` research strategy settings (docs/volatile-swing-v2-research-plan.md section 4, C1).
+
+    One fixed version: there is no tuning grid. Only `atr_screen` and `entry_order` differ between the four
+    pre-registered variants."""
+
+    enabled: bool
+    rsi2_entry: Decimal = Decimal("10")
+    trend_sma_days: int = 200
+    fast_sma_days: int = 50
+    exit_sma_days: int = 5
+    atr_period: int = 14
+    atr_stop_multiple: Decimal = Decimal("3")
+    maximum_holding_days: int = 5
+    risk_fraction: Decimal = Decimal("0.0075")
+    max_open_positions: int = 6
+    max_symbol_equity_fraction: Decimal = Decimal("0.10")
+    slippage_bps: Decimal = Decimal("10")
+    stop_slippage_multiplier: Decimal = Decimal("2")
+    atr_screen: str = "top20"
+    entry_order: str = "limit_at_signal_close"
+
+    def __post_init__(self) -> None:
+        if not (Decimal("0") < self.rsi2_entry < Decimal("100")):
+            raise StrategyConfigError("trend_pullback.rsi2_entry must be within (0, 100)")
+        for name in ("trend_sma_days", "fast_sma_days", "exit_sma_days", "atr_period", "maximum_holding_days",
+                     "max_open_positions"):
+            if getattr(self, name) <= 0:
+                raise StrategyConfigError(f"trend_pullback.{name} must be > 0")
+        if self.fast_sma_days >= self.trend_sma_days:
+            raise StrategyConfigError("trend_pullback.fast_sma_days must be below trend_sma_days")
+        if self.atr_stop_multiple <= 0:
+            raise StrategyConfigError("trend_pullback.atr_stop_multiple must be > 0")
+        for name in ("risk_fraction", "max_symbol_equity_fraction"):
+            if not (Decimal("0") < getattr(self, name) <= Decimal("1")):
+                raise StrategyConfigError(f"trend_pullback.{name} must be within (0, 1]")
+        if self.slippage_bps < 0:
+            raise StrategyConfigError("trend_pullback.slippage_bps must be >= 0")
+        if self.stop_slippage_multiplier < 1:
+            raise StrategyConfigError("trend_pullback.stop_slippage_multiplier must be >= 1")
+        if self.atr_screen not in TREND_PULLBACK_ATR_SCREENS:
+            raise StrategyConfigError(f"trend_pullback.atr_screen must be one of {TREND_PULLBACK_ATR_SCREENS}")
+        if self.entry_order not in ENTRY_ORDERS:
+            raise StrategyConfigError(f"trend_pullback.entry_order must be one of {ENTRY_ORDERS}")
+
+    @property
+    def configuration_hash(self) -> str:
+        """Identity of the values, so a variant built with `dataclasses.replace` never keeps a stale hash."""
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        return hash_config({"trend_pullback": {
+            name: str(value) if isinstance(value, Decimal) else value for name, value in values.items()
+        }})
+
+
+SECTOR_REVERSAL_ATR_SCREENS = ("top20", "none")
+
+
+@dataclass(frozen=True)
+class SectorReversalConfig:
+    """`sector_reversal` research strategy settings (docs/volatile-swing-v2-research-plan.md section 4, C2).
+
+    One fixed version: there is no tuning grid. Only `atr_screen` and `entry_order` differ between the four
+    pre-registered variants."""
+
+    enabled: bool
+    lookback_days: int = 5
+    min_peers: int = 10
+    bottom_fraction: Decimal = Decimal("0.10")
+    trend_sma_days: int = 200
+    atr_period: int = 14
+    atr_stop_multiple: Decimal = Decimal("3")
+    maximum_holding_days: int = 5
+    risk_fraction: Decimal = Decimal("0.0075")
+    max_open_positions: int = 6
+    max_symbol_equity_fraction: Decimal = Decimal("0.10")
+    slippage_bps: Decimal = Decimal("10")
+    stop_slippage_multiplier: Decimal = Decimal("2")
+    atr_screen: str = "top20"
+    entry_order: str = "limit_at_signal_close"
+
+    def __post_init__(self) -> None:
+        for name in ("lookback_days", "min_peers", "trend_sma_days", "atr_period", "maximum_holding_days",
+                     "max_open_positions"):
+            if getattr(self, name) <= 0:
+                raise StrategyConfigError(f"sector_reversal.{name} must be > 0")
+        if self.atr_stop_multiple <= 0:
+            raise StrategyConfigError("sector_reversal.atr_stop_multiple must be > 0")
+        for name in ("bottom_fraction", "risk_fraction", "max_symbol_equity_fraction"):
+            if not (Decimal("0") < getattr(self, name) <= Decimal("1")):
+                raise StrategyConfigError(f"sector_reversal.{name} must be within (0, 1]")
+        if self.slippage_bps < 0:
+            raise StrategyConfigError("sector_reversal.slippage_bps must be >= 0")
+        if self.stop_slippage_multiplier < 1:
+            raise StrategyConfigError("sector_reversal.stop_slippage_multiplier must be >= 1")
+        if self.atr_screen not in SECTOR_REVERSAL_ATR_SCREENS:
+            raise StrategyConfigError(f"sector_reversal.atr_screen must be one of {SECTOR_REVERSAL_ATR_SCREENS}")
+        if self.entry_order not in ENTRY_ORDERS:
+            raise StrategyConfigError(f"sector_reversal.entry_order must be one of {ENTRY_ORDERS}")
+
+    @property
+    def configuration_hash(self) -> str:
+        """Identity of the values, so a variant built with `dataclasses.replace` never keeps a stale hash."""
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        return hash_config({"sector_reversal": {
+            name: str(value) if isinstance(value, Decimal) else value for name, value in values.items()
+        }})
+
+
 @dataclass(frozen=True)
 class ShortlistConfig:
     """Research prefilter limits.
@@ -234,6 +347,10 @@ class StrategyConfig:
     earnings_gap_intraday: EarningsGapIntradayConfig | None = None
     # Optional section: None when `volatile_swing:` is absent from the file.
     volatile_swing: VolatileSwingConfig | None = None
+    # Optional section: None when `trend_pullback:` is absent from the file.
+    trend_pullback: TrendPullbackConfig | None = None
+    # Optional section: None when `sector_reversal:` is absent from the file.
+    sector_reversal: SectorReversalConfig | None = None
 
     def controls_for(self, strategy_id: str) -> StrategyControls:
         try:
@@ -471,6 +588,31 @@ def _parse_volatile_swing(section: object, configuration_hash: str = "") -> Vola
     return VolatileSwingConfig(**values, configuration_hash=configuration_hash)
 
 
+def _strict_values(label: str, config_type: type, section: object) -> dict[str, Any]:
+    """Typed values of one research section: every key of `config_type` is required, unknown keys are
+    rejected, and each value takes the type of the field's default (`enabled` is a bool)."""
+    if not isinstance(section, dict):
+        raise StrategyConfigError(f"{label} must be a mapping")
+    prototypes = {f.name: True if f.name == "enabled" else f.default for f in fields(config_type)}
+    unknown = sorted(set(section) - set(prototypes))
+    if unknown:
+        raise StrategyConfigError(f"{label} has unknown keys: {unknown}")
+    missing = sorted(set(prototypes) - set(section))
+    if missing:
+        raise StrategyConfigError(f"{label} missing keys: {missing}")
+    return {name: _typed_value(f"{label}.{name}", prototypes[name], value) for name, value in section.items()}
+
+
+def _parse_trend_pullback(section: object) -> TrendPullbackConfig:
+    """Strict parse of the `trend_pullback:` section."""
+    return TrendPullbackConfig(**_strict_values("trend_pullback", TrendPullbackConfig, section))
+
+
+def _parse_sector_reversal(section: object) -> SectorReversalConfig:
+    """Strict parse of the `sector_reversal:` section."""
+    return SectorReversalConfig(**_strict_values("sector_reversal", SectorReversalConfig, section))
+
+
 class _UniqueKeySafeLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate mapping keys instead of keeping the last one."""
 
@@ -542,6 +684,40 @@ def load_volatile_swing_config(path: str | Path | None = None) -> VolatileSwingC
     _parse_backtest_only_controls(raw, stage)
     _parse_research_controls(raw, stage)
     return _parse_volatile_swing(raw["volatile_swing"], _sub_hash(raw, "volatile_swing"))
+
+
+def load_trend_pullback_config(path: str | Path | None = None) -> TrendPullbackConfig:
+    """Load and validate the `trend_pullback` section (research / backtest only).
+
+    Fails closed: the section must be present with exactly the known keys, and the strategy's
+    `strategy_controls` mode must be `backtest` (paper, shadow and live are refused). The global
+    `activation_stage` is not changed or consulted."""
+    raw = _read_raw(path)
+    if raw.get("trend_pullback") is None:
+        raise StrategyConfigError("strategy config has no trend_pullback section")
+    selection = raw.get("strategy_candidate_selection")
+    stage = selection.get("activation_stage") if isinstance(selection, dict) else None
+    if stage not in ACTIVATION_STAGES:
+        stage = "STAGE_2_HISTORICAL_BACKTEST"
+    _parse_backtest_only_controls(raw, stage)
+    return _parse_trend_pullback(raw["trend_pullback"])
+
+
+def load_sector_reversal_config(path: str | Path | None = None) -> SectorReversalConfig:
+    """Load and validate the `sector_reversal` section (research / backtest only).
+
+    Fails closed: the section must be present with exactly the known keys, and the strategy's
+    `strategy_controls` mode must be `backtest` (paper, shadow and live are refused). The global
+    `activation_stage` is not changed or consulted."""
+    raw = _read_raw(path)
+    if raw.get("sector_reversal") is None:
+        raise StrategyConfigError("strategy config has no sector_reversal section")
+    selection = raw.get("strategy_candidate_selection")
+    stage = selection.get("activation_stage") if isinstance(selection, dict) else None
+    if stage not in ACTIVATION_STAGES:
+        stage = "STAGE_2_HISTORICAL_BACKTEST"
+    _parse_backtest_only_controls(raw, stage)
+    return _parse_sector_reversal(raw["sector_reversal"])
 
 
 def load_strategy_config(path: str | Path | None = None) -> StrategyConfig:
@@ -617,6 +793,10 @@ def load_strategy_config(path: str | Path | None = None) -> StrategyConfig:
     volatile_swing = (
         _parse_volatile_swing(vs_section, _sub_hash(raw, "volatile_swing")) if vs_section is not None else None
     )
+    tp_section = raw.get("trend_pullback")
+    trend_pullback = _parse_trend_pullback(tp_section) if tp_section is not None else None
+    sr_section = raw.get("sector_reversal")
+    sector_reversal = _parse_sector_reversal(sr_section) if sr_section is not None else None
     backtest_only_controls = _parse_backtest_only_controls(raw, selection["activation_stage"])
     research_controls = _parse_research_controls(raw, selection["activation_stage"])
 
@@ -681,4 +861,6 @@ def load_strategy_config(path: str | Path | None = None) -> StrategyConfig:
         research_controls=research_controls,
         earnings_gap_intraday=earnings_gap_intraday,
         volatile_swing=volatile_swing,
+        trend_pullback=trend_pullback,
+        sector_reversal=sector_reversal,
     )

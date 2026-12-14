@@ -98,7 +98,7 @@ def test_shipped_config_keeps_volatile_swing_at_backtest():
 def test_volatile_swing_is_paper_capable_but_never_a_default_paper_strategy():
     assert PAPER_CAPABLE_RESEARCH_IDS == (SECTION,)
     assert SECTION not in KNOWN_STRATEGY_IDS and SECTION not in BACKTEST_ONLY_STRATEGY_IDS
-    assert BACKTEST_ONLY_STRATEGY_IDS == ("earnings_gap_intraday",)
+    assert BACKTEST_ONLY_STRATEGY_IDS == ("earnings_gap_intraday", "trend_pullback", "sector_reversal")
     assert KNOWN_STRATEGY_IDS == ("momentum_breakout", "mean_reversion", "event_catalyst")
     config = load_strategy_config()
     # `controls` is what the existing paper bridge / paper cycle consume
@@ -300,8 +300,10 @@ def test_selector_paper_bridge_and_runner_never_reference_volatile_swing(relativ
 def test_only_the_scanner_config_report_candidates_and_paper_cycle_modules_import_volatile_swing():
     # volatile_swing_report.py (Step 4) is the backtest runner entry; forward_testing/volatile_swing_candidates.py
     # (Step 6A.2) is the daily candidate list and volatile_swing_paper_cycle.py (Step 6A.3) its dedicated paper
-    # cycle. They are the only importers besides the scanner and config modules, and none is imported by the
-    # selector, paper bridge or generic runner (checked above).
+    # cycle. The v2 research modules reuse its earnings guard: strategies/trend_pullback.py and
+    # strategies/sector_reversal.py (both backtest-only), and its reason codes in
+    # backtesting/research_diagnostics.py. They are the only importers besides the scanner and config modules,
+    # and none is imported by the selector, paper bridge or generic runner (checked above).
     importers = []
     for path in SRC.rglob("*.py"):
         if path.name in {"volatile_swing.py", "config.py", "volatile_swing_report.py"}:
@@ -315,5 +317,7 @@ def test_only_the_scanner_config_report_candidates_and_paper_cycle_modules_impor
             if any(name.endswith("volatile_swing") for name in names):
                 importers.append(path.relative_to(SRC).as_posix())
     assert sorted(set(importers)) == [
+        "backtesting/research_diagnostics.py",
         "forward_testing/volatile_swing_candidates.py", "forward_testing/volatile_swing_paper_cycle.py",
+        "strategies/sector_reversal.py", "strategies/trend_pullback.py",
     ]

@@ -10,6 +10,9 @@ from ..paper_books.config import PartialProfitSection
 from .models import BacktestError
 
 AMBIGUITY_CONSERVATIVE_STOP_FIRST = "CONSERVATIVE_STOP_FIRST"
+ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE = "limit_at_signal_close"
+ENTRY_ORDER_NEXT_OPEN = "next_open"
+ENTRY_ORDERS = (ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE, ENTRY_ORDER_NEXT_OPEN)
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,14 @@ class BacktestConfiguration:
     max_open_positions: int | None = None  # new entries are rejected once this many positions are open
     max_symbol_equity_fraction: Decimal | None = None  # caps one position's notional at this share of equity
     stop_slippage_multiplier: Decimal = Decimal("1")  # scales slippage on STOP and STOP_GAP exits only
+    # "next_open": a market buy at the next session's open plus slippage, whatever the signal's limit price.
+    entry_order: str = ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE
+    # Limit entries only. True: slippage is charged on top of the limit when the open is at or above it, so the
+    # fill may exceed the limit by the slippage. This is a cost model, not an order price. False: the fill
+    # is clamped to the limit.
+    entry_slippage_on_clamped_limit: bool = False
+    # True: the first session that opens at or beyond the drawdown limit blocks every later entry of the run.
+    drawdown_latch: bool = False
 
     def __post_init__(self) -> None:
         if self.end_date < self.start_date or not self.symbols:
@@ -62,5 +73,7 @@ class BacktestConfiguration:
             raise BacktestError("max_symbol_equity_fraction must be in (0,1] when set")
         if not self.stop_slippage_multiplier.is_finite() or self.stop_slippage_multiplier < 1:
             raise BacktestError("stop_slippage_multiplier must be at least 1")
+        if self.entry_order not in ENTRY_ORDERS:
+            raise BacktestError(f"entry_order must be one of {', '.join(ENTRY_ORDERS)}")
         if self.ambiguity_policy != AMBIGUITY_CONSERVATIVE_STOP_FIRST:
             raise BacktestError("only conservative stop-first ambiguity handling is supported")

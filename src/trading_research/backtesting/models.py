@@ -92,7 +92,8 @@ class IntradayBar:
             raise BacktestError("only a post-market bar can be a closing print")
 
 
-SIGNAL_EXIT_KINDS = ("close_above_sma", "close_at_or_above_level")
+SIGNAL_EXIT_FLAGGED_SESSION = "flagged_session"
+SIGNAL_EXIT_KINDS = ("close_above_sma", "close_at_or_above_level", SIGNAL_EXIT_FLAGGED_SESSION)
 
 
 @dataclass(frozen=True)
@@ -103,9 +104,13 @@ class SignalExitRule:
     time exits keep their own precedence). `close_above_sma` is true when the close is strictly above the
     simple average of the last `sma_days` closes (including that close); `close_at_or_above_level` is true
     when the close is at or above `level`. Both use only bars up to and including the evaluated session.
+
+    `flagged_session` is for conditions that need more than the symbol's own bars (a peer-relative
+    return): the caller computes, per symbol, the sessions on whose close the condition holds and passes
+    them to `run_backtest(signal_exit_flags=...)`. Only the engine can evaluate it.
     """
 
-    kind: Literal["close_above_sma", "close_at_or_above_level"]
+    kind: Literal["close_above_sma", "close_at_or_above_level", "flagged_session"]
     sma_days: int | None = None
     level: Decimal | None = None
 
@@ -116,6 +121,9 @@ class SignalExitRule:
         elif self.kind == "close_at_or_above_level":
             if self.level is None or self.level <= 0 or self.sma_days is not None:
                 raise BacktestError("close_at_or_above_level signal exit needs a positive level and no sma_days")
+        elif self.kind == SIGNAL_EXIT_FLAGGED_SESSION:
+            if self.sma_days is not None or self.level is not None:
+                raise BacktestError("flagged_session signal exit takes no sma_days and no level")
         else:
             raise BacktestError(f"unknown signal exit kind {self.kind!r}; expected one of {SIGNAL_EXIT_KINDS}")
 
@@ -129,6 +137,8 @@ def signal_exit_holds(rule: SignalExitRule, bars, index: int) -> bool:
     if rule.kind == "close_at_or_above_level":
         assert rule.level is not None
         return close >= rule.level
+    if rule.kind == SIGNAL_EXIT_FLAGGED_SESSION:
+        raise BacktestError("a flagged_session signal exit needs the run's exit flags; bars alone cannot decide it")
     assert rule.sma_days is not None
     if index + 1 < rule.sma_days:
         return False
@@ -152,8 +162,15 @@ class EntrySignal:
     # Opt-in strategy rank among signals generated after the same session (lower fills first, volatile_swing).
     # None => legacy signal-id order, and the signal-set hash is unchanged.
     entry_priority: int | None = None
+    # Opt-in per-signal entry order ("limit_at_signal_close" | "next_open"), for a book that combines
+    # candidates frozen under different conventions (volatile-swing v2). None => the configuration's
+    # `entry_order`, and the signal-set hash is unchanged.
+    entry_order: str | None = None
 
     def __post_init__(self) -> None:
+        # The values of `configuration.ENTRY_ORDERS` (which imports this module).
+        if self.entry_order not in (None, "limit_at_signal_close", "next_open"):
+            raise BacktestError("entry signal entry_order must be limit_at_signal_close or next_open")
         if self.entry_priority is not None and (
             isinstance(self.entry_priority, bool) or not isinstance(self.entry_priority, int) or self.entry_priority < 0
         ):
@@ -215,3 +232,6 @@ class BacktestResult:
     # Sessions whose opening drawdown was at or beyond the limit, whether or not a signal arrived to be
     # rejected. Not persisted: it is derived from the same bars and configuration as the daily states.
     drawdown_breach_sessions: tuple[date, ...] = ()
+    # Set only under `drawdown_latch`: the session from which every later entry was blocked. It also appears
+    # in `metrics` as `drawdown_latched_session` (ISO date), and only when set.
+    drawdown_latched_session: date | None = None

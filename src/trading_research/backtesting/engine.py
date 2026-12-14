@@ -7,6 +7,7 @@ bar's range. If stop and favorable exits are both touched, the stop wins.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_FLOOR, Decimal
@@ -15,10 +16,12 @@ from ..analysis.indicators import OHLCBar, average_true_range, atr_risk_levels
 from ..evidence_providers.economic_calendar import evaluate_economic_event_blackout
 from ..hashing import ConfigHashError, hash_config
 from ..paper_books.lifecycle_state import calculate_partial_close_quantity
-from .configuration import BacktestConfiguration
+from .configuration import (
+    ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE, ENTRY_ORDER_NEXT_OPEN, BacktestConfiguration,
+)
 from .data_provider import HistoricalDataProvider
 from .models import (
-    BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
+    SIGNAL_EXIT_FLAGGED_SESSION, BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
     EntrySignal, HistoricalBar, SignalExitRule, signal_exit_holds,
 )
 from .reports import build_report
@@ -64,6 +67,8 @@ def _signal_row(signal: EntrySignal) -> dict:
     # Likewise only a ranked signal gains this key: the rank changes which signal fills a contested slot.
     if signal.entry_priority is not None:
         row["entry_priority"] = signal.entry_priority
+    if signal.entry_order is not None:
+        row["entry_order"] = signal.entry_order
     return row
 
 
@@ -95,6 +100,12 @@ def _non_default_engine_options(config: BacktestConfiguration) -> dict:
         options["max_symbol_equity_fraction"] = config.max_symbol_equity_fraction
     if config.stop_slippage_multiplier != Decimal("1"):
         options["stop_slippage_multiplier"] = config.stop_slippage_multiplier
+    if config.entry_order != ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE:
+        options["entry_order"] = config.entry_order
+    if config.entry_slippage_on_clamped_limit:
+        options["entry_slippage_on_clamped_limit"] = True
+    if config.drawdown_latch:
+        options["drawdown_latch"] = True
     return options
 
 
@@ -177,10 +188,14 @@ def run_backtest(
     strategy_id: str | None = None, strategy_version: str | None = None,
     strategy_config_hash: str | None = None, run_context: dict | None = None,
     history_start: date | None = None,
+    signal_exit_flags: Mapping[str, Collection[date]] | None = None,
 ) -> BacktestResult:
     """`history_start`, when given, loads bars from that earlier date so indicators (ATR) have the
     warm-up history they need, while sessions, daily states and the benchmark return still cover only
-    `configuration.start_date..end_date`. Omitted, the run behaves exactly as before."""
+    `configuration.start_date..end_date`. Omitted, the run behaves exactly as before.
+
+    `signal_exit_flags` (symbol -> sessions on whose close the exit holds) decides `flagged_session`
+    signal exits and is required when any signal carries one. It is part of the run identity."""
     config = configuration
     if history_start is not None and history_start > config.start_date:
         raise BacktestError("history_start must not be after the configuration start_date")
@@ -204,6 +219,16 @@ def run_backtest(
     # (the legacy default) the identity is unchanged.
     if history_start is not None:
         identity["history_start"] = history_start.isoformat()
+    exit_flags: dict[str, frozenset[date]] = {}
+    if signal_exit_flags is not None:
+        exit_flags = {symbol: frozenset(signal_exit_flags.get(symbol, ())) for symbol in config.symbols}
+        digest = hashlib.sha256()
+        for symbol in sorted(exit_flags):
+            days = ",".join(day.isoformat() for day in sorted(exit_flags[symbol]))
+            digest.update(f"{symbol}:{days};".encode())
+        identity["signal_exit_flags"] = digest.hexdigest()
+    elif any(s.signal_exit is not None and s.signal_exit.kind == SIGNAL_EXIT_FLAGGED_SESSION for s in signals):
+        raise BacktestError("signals carry a flagged_session exit but no signal_exit_flags were given")
     input_hash = hash_config(identity)
     run_id = "backtest-" + hashlib.sha256(input_hash.encode()).hexdigest()[:32]
     final_as_of = datetime.combine(config.end_date, time(23, 59, 59), tzinfo=timezone.utc)
@@ -249,6 +274,7 @@ def run_backtest(
     fills: list[BacktestFill] = []
     daily_states: list[BacktestDailyState] = []
     breach_sessions: list[date] = []
+    latched_session: date | None = None  # only ever set under `drawdown_latch`
     unresolved: list[str] = []
     previous_closes: dict[str, Decimal] = {}
 
@@ -260,7 +286,11 @@ def run_backtest(
 
     def rule_holds_on(rule: SignalExitRule, symbol: str, session: date) -> bool:
         index = bar_positions[symbol].get(session)
-        return index is not None and signal_exit_holds(rule, bars_by_symbol[symbol], index)
+        if index is None:
+            return False
+        if rule.kind == SIGNAL_EXIT_FLAGGED_SESSION:
+            return session in exit_flags.get(symbol, ())
+        return signal_exit_holds(rule, bars_by_symbol[symbol], index)
 
     def mark_equity(date_value, price_kind: str = "close") -> tuple[Decimal, Decimal]:
         market_value = Decimal("0")
@@ -371,6 +401,8 @@ def run_backtest(
         current_drawdown = (pre_entry_equity - peak_equity) / peak_equity
         if current_drawdown <= -config.max_drawdown_fraction:
             breach_sessions.append(current_date)
+            if config.drawdown_latch and latched_session is None:
+                latched_session = current_date
 
         for signal in eligible_signals.get(current_date, []):
             if signal.symbol in positions:
@@ -386,9 +418,9 @@ def run_backtest(
                     "signal_id": signal.signal_id, "reason": "DAILY_LOSS_LIMIT", "market_date": current_date,
                 })
                 continue
-            if current_drawdown <= -config.max_drawdown_fraction:
-                # The date lets reports tell blocked periods from resumed ones: the breaker re-reads
-                # opening drawdown every session and does not latch.
+            if latched_session is not None or current_drawdown <= -config.max_drawdown_fraction:
+                # The date lets reports tell blocked periods from resumed ones: by default the breaker
+                # re-reads opening drawdown every session; only `drawdown_latch` keeps it tripped.
                 rejected.append({
                     "signal_id": signal.signal_id, "reason": "DRAWDOWN_LIMIT", "market_date": current_date,
                 })
@@ -402,7 +434,12 @@ def run_backtest(
                 rejected.append({"signal_id": signal.signal_id, "reason": "ECONOMIC_EVENT_BLACKOUT"})
                 continue
             bar = bar_maps[signal.symbol].get(current_date)
-            if bar is None or bar.low > signal.limit_price:
+            market_entry = (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN
+            if market_entry:
+                if bar is None:
+                    rejected.append({"signal_id": signal.signal_id, "reason": "NO_BAR"})
+                    continue
+            elif bar is None or bar.low > signal.limit_price:
                 rejected.append({"signal_id": signal.signal_id, "reason": "LIMIT_NOT_FILLED"})
                 continue
             prior = [
@@ -415,11 +452,10 @@ def run_backtest(
             if atr is None or atr <= 0:
                 rejected.append({"signal_id": signal.signal_id, "reason": "ATR_UNAVAILABLE"})
                 continue
-            base_fill = min(bar.open, signal.limit_price)
-            fill_price = min(
-                signal.limit_price,
-                base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000")),
-            )
+            base_fill = bar.open if market_entry else min(bar.open, signal.limit_price)
+            fill_price = base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000"))
+            if not market_entry and not config.entry_slippage_on_clamped_limit:
+                fill_price = min(signal.limit_price, fill_price)
             stop, target = atr_risk_levels(
                 entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
                 target_multiple=config.initial_target_multiple,
@@ -507,11 +543,13 @@ def run_backtest(
     })
     if run_context is not None:
         report["run_context"] = run_context
+    if latched_session is not None:
+        report["drawdown_latched_session"] = latched_session.isoformat()
     result = BacktestResult(
         backtest_run_id=run_id, configuration_hash=config_hash,
         daily_states=tuple(daily_states), fills=tuple(fills), rejected_entries=tuple(rejected),
         metrics=report, unresolved_evaluations=tuple(unresolved),
-        drawdown_breach_sessions=tuple(breach_sessions),
+        drawdown_breach_sessions=tuple(breach_sessions), drawdown_latched_session=latched_session,
     )
     if conn is not None:
         _persist_result(

@@ -29,6 +29,10 @@ which can postdate the session) therefore pass the unadjusted bars as
 the signals keep the adjusted bars. Without them the adjusted bars are used for
 every rule.
 
+`raw_closes` (volatile-swing v2 plan V7) gives the price floor alone its basis: symbol -> session ->
+unadjusted close. When given, rule 2 reads it instead of any bar close, and a symbol with no raw close
+for the session is excluded as `no_bar`.
+
 No broker, model, scheduler or network import lives here.
 """
 from __future__ import annotations
@@ -220,6 +224,7 @@ def _screen_prepared(
     session: date, prepared: _Prepared, asset_meta: Mapping[str, AssetMeta], *,
     min_price: Decimal, min_dollar_volume: Decimal, min_history: int, top_fraction: Decimal,
     price_prepared: _Prepared | None = None,
+    raw_closes: Mapping[str, Mapping[date, Decimal]] | None = None,
 ) -> UniverseSessionResult:
     exclusions: dict[str, tuple[str, ...]] = {}
     candidates: list[tuple[Decimal, str]] = []
@@ -236,8 +241,15 @@ def _screen_prepared(
             if price_count == 0 or price_dates[price_count - 1] != session:
                 exclusions[symbol] = (REASON_NO_BAR,)
                 continue
+        floor_close = price_bars[price_count - 1].close
+        if raw_closes is not None:
+            raw_close = raw_closes.get(symbol, {}).get(session)
+            if raw_close is None:
+                exclusions[symbol] = (REASON_NO_BAR,)
+                continue
+            floor_close = raw_close
         reasons = list(asset_exclusions(asset_meta.get(symbol)))
-        if price_bars[price_count - 1].close < min_price:
+        if floor_close < min_price:
             reasons.append(REASON_PRICE)
         if count < min_history or price_count < DOLLAR_VOLUME_SESSIONS:
             reasons.append(REASON_HISTORY)
@@ -273,14 +285,16 @@ def screen_session(
     min_price: Decimal = Decimal("10"), min_dollar_volume: Decimal = Decimal("25000000"),
     min_history: int = 220, top_fraction: Decimal = Decimal("0.20"),
     price_bars_by_symbol: Mapping[str, tuple[HistoricalBar, ...]] | None = None,
+    raw_closes: Mapping[str, Mapping[date, Decimal]] | None = None,
 ) -> UniverseSessionResult:
     """Screen one session. Reads only bars dated on or before `session`. `price_bars_by_symbol` (unadjusted)
-    is the basis of the price and dollar-volume rules when given."""
+    is the basis of the price and dollar-volume rules when given; `raw_closes` of the price floor alone."""
     _validate(min_price, min_dollar_volume, min_history, top_fraction)
     return _screen_prepared(
         session, _prepare(bars_by_symbol), asset_meta, min_price=min_price,
         min_dollar_volume=min_dollar_volume, min_history=min_history, top_fraction=top_fraction,
         price_prepared=None if price_bars_by_symbol is None else _prepare(price_bars_by_symbol),
+        raw_closes=raw_closes,
     )
 
 
@@ -290,9 +304,11 @@ def screen_universe(
     min_price: Decimal = Decimal("10"), min_dollar_volume: Decimal = Decimal("25000000"),
     min_history: int = 220, top_fraction: Decimal = Decimal("0.20"),
     price_bars_by_symbol: Mapping[str, tuple[HistoricalBar, ...]] | None = None,
+    raw_closes: Mapping[str, Mapping[date, Decimal]] | None = None,
 ) -> dict[date, UniverseSessionResult]:
     """Screen every session in `sessions`; bars are sorted once, not per session. `price_bars_by_symbol`
-    (unadjusted) is the basis of the price and dollar-volume rules when given."""
+    (unadjusted) is the basis of the price and dollar-volume rules when given; `raw_closes` of the price
+    floor alone."""
     _validate(min_price, min_dollar_volume, min_history, top_fraction)
     prepared = _prepare(bars_by_symbol)
     price_prepared = None if price_bars_by_symbol is None else _prepare(price_bars_by_symbol)
@@ -300,7 +316,7 @@ def screen_universe(
         session: _screen_prepared(
             session, prepared, asset_meta, min_price=min_price,
             min_dollar_volume=min_dollar_volume, min_history=min_history, top_fraction=top_fraction,
-            price_prepared=price_prepared,
+            price_prepared=price_prepared, raw_closes=raw_closes,
         )
         for session in sorted(set(sessions))
     }
