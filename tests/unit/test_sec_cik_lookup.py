@@ -163,6 +163,22 @@ def test_sic_out_refetches_files_saved_without_a_sic(tmp_path):
     assert again.saved == 1 and json.loads(path.read_text())["sic"] == "3571"
 
 
+@pytest.mark.parametrize("stale_sic", ["", "n/a", None, 3571])
+def test_sic_out_refetches_files_saved_with_an_empty_or_invalid_sic(tmp_path, stale_sic):
+    sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW)
+    path = tmp_path / "sec-history" / "AAPL.json"
+    doc = json.loads(path.read_text())
+    doc["sic"] = stale_sic
+    path.write_text(json.dumps(doc))
+    assert sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW).already_saved == 1
+    again = sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW, require_sic=True)
+    assert again.saved == 1 and again.already_saved == 0
+    assert json.loads(path.read_text())["sic"] == "3571"
+    # A usable SIC code is complete: no further refresh.
+    third = sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW, require_sic=True)
+    assert third.saved == 0 and third.already_saved == 1
+
+
 def test_cik_lookup_flag_needs_the_asset_csv(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "snapshot_symbols", lambda path: ["AAPL"])
     argv = ["fetch", "--snapshot", "s.json", "--delisted-cik-lookup", str(tmp_path / "cik.txt")]

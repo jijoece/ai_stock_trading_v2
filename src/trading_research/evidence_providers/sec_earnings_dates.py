@@ -73,11 +73,18 @@ def _raw_path(raw_dir: Path, symbol: str) -> Path:
     return Path(raw_dir) / RAW_KIND / f"{symbol.upper()}.json"
 
 
+def _has_sic(doc: Mapping[str, Any]) -> bool:
+    """True when the raw file records a usable SIC code: a non-empty string of digits."""
+    sic = doc.get("sic")
+    return isinstance(sic, str) and sic.isascii() and sic.isdigit()
+
+
 def _is_done(
     raw_dir: Path, symbol: str, since: date, refresh_before: datetime | None, require_sic: bool = False,
 ) -> bool:
     """A saved file counts when it reaches back to `since` and was not fetched before `refresh_before`.
-    With `require_sic`, a file saved before SIC codes were recorded does not count."""
+    With `require_sic`, a file with no usable SIC code (missing, empty, or not digits) does not count, so it
+    is fetched again; SEC may still have no code for it, and the run then saves an empty one again."""
     path = _raw_path(raw_dir, symbol)
     if not path.exists():
         return False
@@ -87,7 +94,7 @@ def _is_done(
         fetched = datetime.fromisoformat(str(doc["fetched_at"]))
     except (EarningsExportError, KeyError, TypeError, ValueError):
         return False
-    if saved_since > since or (require_sic and "sic" not in doc):
+    if saved_since > since or (require_sic and not _has_sic(doc)):
         return False
     return refresh_before is None or (fetched.tzinfo is not None and fetched >= refresh_before)
 

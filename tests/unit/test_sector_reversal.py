@@ -203,6 +203,18 @@ def test_the_peer_median_excludes_the_stock_itself():
     assert section.relative["S00"] == pytest.approx(D("-0.115"), abs=D("0.0001"))
 
 
+def test_tied_returns_exclude_exactly_one_copy_of_the_stock_itself():
+    # Several names share each return, so the value-based exclusion must leave each stock's peers intact.
+    tied = {f"S{i:02d}": [-0.12, -0.12, -0.12, -0.04, -0.04, 0.0, 0.0, 0.03, 0.03, 0.03, 0.07, 0.07][i]
+            for i in range(12)}
+    bars = _market(tied)
+    section = sector_reversal_cross_sections(_config(), _universe(bars), bars, _sectors(bars))[_session(bars)]
+    assert set(section.relative) == set(tied)
+    for symbol in tied:
+        peers = [value for other, value in section.own.items() if other != symbol]
+        assert section.relative[symbol] == section.own[symbol] - median(peers)
+
+
 def test_a_sector_with_fewer_than_min_peers_is_skipped():
     bars = _market({**RETURNS, **{f"T{i:02d}": -0.05 - i / 1000 for i in range(10)}})
     sectors = {symbol: "35" if symbol.startswith("S") else "60" for symbol in bars}
