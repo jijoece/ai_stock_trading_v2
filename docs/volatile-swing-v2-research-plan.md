@@ -160,7 +160,11 @@ results stay byte-identical (`tests/unit/test_backtest_engine_golden.py`).
 
 ### R3 — Engine and report options (all opt-in)
 
-- `entry_order: next_open`: a market fill at the next open plus slippage.
+- `entry_order: next_open`: a market fill at the next open plus slippage. The
+  entry is admitted and sized on the book as it stood at the open, so a slot,
+  cash or equity freed by an exit later that session cannot be used. The new
+  position then holds the rest of its entry bar, so its stop, partial profit
+  and target can trigger that session (PR 49 review).
   The default stays the limit.
 - Fix entry slippage on clamped limit fills so every entry pays the configured
   slippage. This changes v1 results, so it is opt-in under a new flag and the

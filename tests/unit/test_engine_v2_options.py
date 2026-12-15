@@ -153,6 +153,107 @@ def test_next_open_waits_for_the_next_bar_when_a_session_is_missing():
     assert (buy.market_date, buy.fill_price) == (_session(ENTRY_INDEX + 1), D("103"))
 
 
+def test_next_open_entry_is_stopped_out_on_its_entry_session():
+    # PR 49 review: bought at the open of 103, ATR(2) = 2 puts the stop at 99; the entry bar's low of 98
+    # crosses it, so the position must exit that same session at the stop, not ride to the next bar.
+    rows = [*WARMUP, (103, 104, 98, 103), (103, 104, 102, 103)]
+    result = _run(rows, signal=_signal(stop=None), entry_order="next_open", use_target=False)
+    [buy] = _buys(result)
+    [sell] = _sells(result)
+    assert buy.market_date == sell.market_date == _session(ENTRY_INDEX)
+    assert (sell.exit_reason, sell.fill_price, sell.quantity) == ("HARD_OR_TRAILING_STOP", D("99"), buy.quantity)
+
+
+def test_next_open_strategy_stop_at_or_above_the_open_sells_at_the_open():
+    # Slippage lifts the fill above a strategy stop that sits at the open: the stop is marketable at once.
+    rows = [*WARMUP, (100, 101, 99.5, 100), FLAT]
+    result = _run(rows, signal=_signal(stop="100.05"), entry_order="next_open", slippage_bps=D("10"))
+    [sell] = _sells(result)
+    assert sell.market_date == _session(ENTRY_INDEX)
+    assert sell.exit_reason == "STOP_GAP"
+    assert sell.fill_price == D("100") * (1 - D("10") / D("10000"))
+
+
+def test_next_open_entry_surviving_its_session_is_unchanged():
+    # Low 102 stays above the 99 stop: one BUY, no same-session exit.
+    result = _run(GAP_UP, signal=_signal(stop=None), entry_order="next_open", use_target=False)
+    assert len(_buys(result)) == 1
+    assert not _sells(result)
+
+
+def test_limit_entry_still_ignores_its_entry_bar_stop():
+    # The legacy limit path is unchanged: a limit fill is not stopped on its entry bar.
+    rows = [*WARMUP, (99, 100, 90, 99), FLAT]
+    result = _run(rows, use_target=False)
+    assert len(_buys(result)) == 1
+    assert not [s for s in _sells(result) if s.market_date == _session(ENTRY_INDEX)]
+
+
+# AAA is bought on session 0 and held into the entry session; BBB signals for that session's open.
+_HELD_THEN_BBB = (
+    EntrySignal(
+        signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+        limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"),
+    ),
+    _signal("BBB"),
+)
+
+
+def _slot_run(aaa_entry_low, **overrides):
+    rows = {
+        "AAA": [*WARMUP, (100, 101, aaa_entry_low, 100), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    return _run_many(rows, _HELD_THEN_BBB, max_open_positions=1, use_target=False, **overrides)
+
+
+def test_next_open_cannot_take_a_slot_freed_by_a_later_intraday_stop():
+    # PR 49 review: the book is full at the open. AAA's stop at 94 is touched only intraday (low 93), so
+    # BBB's market-at-open order must still see the book full; a later price cannot admit it.
+    for low in ("99", "93"):
+        result = _slot_run(low, entry_order="next_open")
+        assert _reasons(result) == {"sig-BBB": "MAX_OPEN_POSITIONS"}, low
+        assert {fill.symbol for fill in _buys(result)} == {"AAA"}, low
+
+
+def test_next_open_can_take_a_slot_freed_at_the_open():
+    # AAA gaps through its stop at the open (STOP_GAP): the slot is free before BBB's market order.
+    rows = {
+        "AAA": [*WARMUP, (93, 94, 92, 93), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    result = _run_many(rows, _HELD_THEN_BBB, max_open_positions=1, use_target=False, entry_order="next_open")
+    assert not result.rejected_entries
+    assert [fill.symbol for fill in _buys(result)] == ["AAA", "BBB"]
+
+
+def test_limit_entry_keeps_using_a_slot_freed_by_an_intraday_stop():
+    # Legacy limit behaviour is unchanged: a limit order rests all session, so it may fill after the stop.
+    rows = {
+        "AAA": [*WARMUP, (100, 101, 93, 100), FLAT],
+        "BBB": [*WARMUP, (101, 102, 99, 100), FLAT],
+    }
+    result = _run_many(rows, _HELD_THEN_BBB, max_open_positions=1, use_target=False)
+    assert [fill.symbol for fill in _buys(result)] == ["AAA", "BBB"]
+
+
+def test_next_open_cannot_spend_cash_released_by_a_later_intraday_stop():
+    # AAA takes nearly all the cash; its intraday stop returns it only after BBB's open.
+    signals = (
+        EntrySignal(
+            signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+            limit_price=D("100"), quantity_hint=D("999"), initial_stop_reference=D("94"),
+        ),
+        _signal("BBB"),
+    )
+    rows = {
+        "AAA": [*WARMUP, (100, 101, 93, 100), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    result = _run_many(rows, signals, use_target=False, risk_fraction=D("0.5"), entry_order="next_open")
+    assert _reasons(result) == {"sig-BBB": "ZERO_SHARES_AT_RISK_CAP"}
+
+
 # -- slippage on a clamped limit --------------------------------------------------------------------
 
 
