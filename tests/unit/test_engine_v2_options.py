@@ -3,6 +3,7 @@ clamped limit entry and the latching drawdown breaker. Every default must leave 
 IDs untouched (the byte-identical guard lives in test_backtest_engine_golden.py)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
@@ -258,21 +259,67 @@ def test_next_open_cannot_spend_cash_released_by_a_later_intraday_stop():
 def test_next_open_admission_does_not_depend_on_a_same_session_limit_fill(aaa_low):
     # PR 49 review: one free slot; AAA is a limit order (100) that sorts first, BBB a next_open order. AAA's
     # session low decides whether its limit fills, so it must not decide whether BBB buys at the open.
-    signals = (
-        _signal("AAA"),
-        EntrySignal(
-            signal_id="sig-BBB", symbol="BBB", generated_after_session=_session(ENTRY_INDEX - 1),
-            limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"), entry_order="next_open",
-        ),
-    )
+    signals = (_signal("AAA"), _next_open_signal("BBB"))
     rows = {
         "AAA": [*WARMUP, (103, 104, aaa_low, 103), FLAT],
         "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
     }
     result = _run_many(rows, signals, max_open_positions=1, use_target=False)
-    assert [(fill.symbol, fill.market_date) for fill in _buys(result)] == [("BBB", _session(ENTRY_INDEX))]
-    # BBB took the slot at the open, so AAA is refused on capacity before its limit is ever checked.
+    # AAA ranks first, so its slot is reserved at the open whether or not its limit later fills: BBB is
+    # refused in both cases, and only AAA's own fill depends on its low.
+    assert _reasons(result)["sig-BBB"] == "MAX_OPEN_POSITIONS"
+    if aaa_low == "99":
+        assert [(fill.symbol, fill.market_date) for fill in _buys(result)] == [("AAA", _session(ENTRY_INDEX))]
+        assert _reasons(result) == {"sig-BBB": "MAX_OPEN_POSITIONS"}
+    else:
+        assert not result.fills
+        assert _reasons(result) == {"sig-AAA": "LIMIT_NOT_FILLED", "sig-BBB": "MAX_OPEN_POSITIONS"}
+
+
+def _next_open_signal(symbol: str, *, priority: int | None = None) -> EntrySignal:
+    return EntrySignal(
+        signal_id=f"sig-{symbol}", symbol=symbol, generated_after_session=_session(ENTRY_INDEX - 1),
+        limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"), entry_order="next_open",
+        entry_priority=priority,
+    )
+
+
+def _ranked_limit_signal(symbol: str, priority: int) -> EntrySignal:
+    return replace(_signal(symbol), quantity_hint=D("10"), entry_priority=priority)
+
+
+_MIXED_ROWS = {
+    "AAA": [*WARMUP, (103, 104, 99, 103), FLAT],  # reaches the 100 limit
+    "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    "CCC": [*WARMUP, (103, 104, 102, 103), FLAT],
+}
+
+
+def test_lower_ranked_next_open_does_not_displace_a_higher_ranked_limit():
+    # PR 49 review: the combined book's slot order (trend_pullback before sector_reversal) wins across entry
+    # orders. AAA is a rank-0 limit order, BBB a rank-1 next_open order, and one slot is free.
+    signals = (_ranked_limit_signal("AAA", 0), _next_open_signal("BBB", priority=1))
+    result = _run_many(_MIXED_ROWS, signals, max_open_positions=1, use_target=False)
+    assert [fill.symbol for fill in _buys(result)] == ["AAA"]
+    assert _reasons(result) == {"sig-BBB": "MAX_OPEN_POSITIONS"}
+
+
+def test_higher_ranked_next_open_keeps_its_slot_ahead_of_a_limit():
+    signals = (_next_open_signal("BBB", priority=0), _ranked_limit_signal("AAA", 1))
+    result = _run_many(_MIXED_ROWS, signals, max_open_positions=1, use_target=False)
+    assert [fill.symbol for fill in _buys(result)] == ["BBB"]
     assert _reasons(result) == {"sig-AAA": "MAX_OPEN_POSITIONS"}
+
+
+def test_next_open_takes_a_slot_left_after_the_reserved_higher_ranked_limits():
+    # Two free slots: the rank-0 limit reserves one, so the rank-1 next_open takes the other and the rank-2
+    # next_open is refused.
+    signals = (
+        _ranked_limit_signal("AAA", 0), _next_open_signal("BBB", priority=1), _next_open_signal("CCC", priority=2),
+    )
+    result = _run_many(_MIXED_ROWS, signals, max_open_positions=2, use_target=False)
+    assert sorted(fill.symbol for fill in _buys(result)) == ["AAA", "BBB"]
+    assert _reasons(result) == {"sig-CCC": "MAX_OPEN_POSITIONS"}
 
 
 # -- slippage on a clamped limit --------------------------------------------------------------------

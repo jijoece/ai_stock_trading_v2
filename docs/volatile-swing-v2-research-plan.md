@@ -164,7 +164,10 @@ results stay byte-identical (`tests/unit/test_backtest_engine_golden.py`).
   entry is admitted and sized on the book as it stood at the open, so a slot,
   cash or equity freed by an exit later that session cannot be used. The new
   position then holds the rest of its entry bar, so its stop, partial profit
-  and target can trigger that session (PR 49 review).
+  and target can trigger that session (PR 49 review). It is admitted before
+  that session's limit entries, but every higher-ranked limit entry for a
+  symbol not held at the open counts as a taken slot, filled or not, so the
+  combined book's slot order holds across entry orders.
   The default stays the limit.
 - Fix entry slippage on clamped limit fills so every entry pays the configured
   slippage. This changes v1 results, so it is opt-in under a new flag and the

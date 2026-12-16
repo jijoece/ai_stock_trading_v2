@@ -7,7 +7,8 @@ bar's range. If stop and favorable exits are both touched, the stop wins.
 A `next_open` (market-at-open) entry is decided on the book as it stood at the open:
 it cannot use a slot, cash or equity that an exit later in that session released,
 and it is admitted before any same-session limit entry, whose fill depends on the
-session's low.
+session's low. It still keeps the slot order: every higher-ranked limit entry for a
+symbol not held at the open counts as a taken slot, whether or not it later fills.
 Bought at the open, it then holds the rest of its entry bar, so its stop, partial
 profit and target can trigger that same session.
 """
@@ -445,17 +446,29 @@ def run_backtest(
 
         # Market-at-open orders execute at the open, before any resting limit can trigger, so they are
         # admitted first: whether a limit fills depends on the session's low, which an opening decision must
-        # not see. The sort is stable, so a book with one entry order keeps its legacy processing order.
+        # not see. The slot order still holds: a market-at-open order counts every higher-ranked limit order
+        # for a symbol not held at the open as a taken slot, filled or not, so it never displaces one. The
+        # sort is stable, so a book with one entry order keeps its legacy processing order.
+        ranked_signals = eligible_signals.get(current_date, [])
+        held_at_open = positions.keys() | intraday_closed
+        limits_ahead: set[str] = set()
+        reserved_ahead: dict[str, int] = {}
+        for signal in ranked_signals:
+            if (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN:
+                reserved_ahead[signal.signal_id] = len(limits_ahead - {signal.symbol})
+            elif signal.symbol not in held_at_open:
+                limits_ahead.add(signal.symbol)
         session_signals = sorted(
-            eligible_signals.get(current_date, []),
-            key=lambda item: (item.entry_order or config.entry_order) != ENTRY_ORDER_NEXT_OPEN,
+            ranked_signals, key=lambda item: (item.entry_order or config.entry_order) != ENTRY_ORDER_NEXT_OPEN,
         )
         for signal in session_signals:
             market_entry = (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN
             if signal.symbol in positions or (market_entry and signal.symbol in intraday_closed):
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})
                 continue
-            held = len(positions) + (len(intraday_closed - positions.keys()) if market_entry else 0)
+            held = len(positions) + (
+                len(intraday_closed - positions.keys()) + reserved_ahead[signal.signal_id] if market_entry else 0
+            )
             if config.max_open_positions is not None and held >= config.max_open_positions:
                 rejected.append({
                     "signal_id": signal.signal_id, "reason": "MAX_OPEN_POSITIONS", "market_date": current_date,
