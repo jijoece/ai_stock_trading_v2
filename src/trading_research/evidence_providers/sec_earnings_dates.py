@@ -35,7 +35,7 @@ import io
 import os
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ from .errors import ProviderError
 from .sec_cik_lookup import MATCH_EXACT, MATCH_KINDS, map_names
 
 SIC_CSV_HEADER = ("symbol", "cik", "sic", "sic_description", "captured_at")
+SIC_ABSENT_AT_SEC = "sic_absent_at_sec"  # raw-file flag: SEC's submissions response carried no SIC code
 SIC_CSV_VERSION_LINE = "# schema: sec-sic/v1"
 CIK_SOURCE_LOOKUP = "cik-lookup-data"
 
@@ -79,12 +80,18 @@ def _has_sic(doc: Mapping[str, Any]) -> bool:
     return isinstance(sic, str) and sic.isascii() and sic.isdigit()
 
 
+def _sec_has_no_sic(doc: Mapping[str, Any]) -> bool:
+    """True when the fetch that saved the file found no SIC code in SEC's own response (many funds and
+    business development companies have none). That answer is final: fetching again returns it again."""
+    return doc.get("sic") == "" and doc.get(SIC_ABSENT_AT_SEC) is True
+
+
 def _is_done(
     raw_dir: Path, symbol: str, since: date, refresh_before: datetime | None, require_sic: bool = False,
 ) -> bool:
     """A saved file counts when it reaches back to `since` and was not fetched before `refresh_before`.
     With `require_sic`, a file with no usable SIC code (missing, empty, or not digits) does not count, so it
-    is fetched again; SEC may still have no code for it, and the run then saves an empty one again."""
+    is fetched again, unless the fetch that saved it recorded that SEC itself has no code for the filer."""
     path = _raw_path(raw_dir, symbol)
     if not path.exists():
         return False
@@ -94,7 +101,7 @@ def _is_done(
         fetched = datetime.fromisoformat(str(doc["fetched_at"]))
     except (EarningsExportError, KeyError, TypeError, ValueError):
         return False
-    if saved_since > since or (require_sic and not _has_sic(doc)):
+    if saved_since > since or (require_sic and not (_has_sic(doc) or _sec_has_no_sic(doc))):
         return False
     return refresh_before is None or (fetched.tzinfo is not None and fetched >= refresh_before)
 
@@ -126,10 +133,12 @@ class HistoryFetchSummary:
     stopped_reason: str | None
     remaining: int
     cik_match: dict[str, Any] | None = None  # only with a CIK lookup
+    no_sic: tuple[str, ...] | None = None  # only with require_sic: saved symbols SEC gives no SIC code
 
     @property
     def complete(self) -> bool:
-        """Every symbol with a CIK has a current file. `no_cik` symbols are permanent gaps, not work left."""
+        """Every symbol with a CIK has a current file. `no_cik` symbols are permanent gaps, not work left;
+        so are `no_sic` symbols, whose file is saved but SEC has no SIC code for."""
         return self.remaining == 0 and not self.failed and self.stopped_reason is None
 
     def as_dict(self) -> dict[str, Any]:
@@ -139,6 +148,7 @@ class HistoryFetchSummary:
             "failed": dict(sorted(self.failed.items())), "stopped_reason": self.stopped_reason,
             "remaining": self.remaining, "complete": self.complete,
             **({} if self.cik_match is None else {"cik_match": self.cik_match}),
+            **({} if self.no_sic is None else {"no_sic_count": len(self.no_sic), "no_sic": list(self.no_sic)}),
         }
 
 
@@ -156,6 +166,17 @@ def cik_match_report(listing_kinds: Iterable[tuple[str, str]]) -> dict[str, Any]
         if kind in match_kind:
             match_kind[kind] += 1
     return {"by_match_kind": match_kind, "by_listing": listings}
+
+
+def _saved_without_sec_sic(raw_dir: Path, symbol: str) -> bool:
+    path = _raw_path(raw_dir, symbol)
+    if not path.exists():
+        return False
+    try:
+        doc = _read_json(path)
+    except EarningsExportError:
+        return False
+    return isinstance(doc, dict) and _sec_has_no_sic(doc)
 
 
 def _saved_from_lookup(raw_dir: Path, symbol: str) -> bool:
@@ -186,7 +207,24 @@ def fetch_sec_filing_history(
 
     With `cik_lookup` (a `sec_cik_lookup` name index), a symbol in `delisted_names` (symbol -> asset name)
     that the ticker index does not know is fetched by its exact, unique name match. With `require_sic`,
-    saved files that carry no SIC code are fetched again."""
+    saved files that carry no SIC code are fetched again, except those whose fetch recorded that SEC has
+    none; the summary lists those symbols as `no_sic`."""
+    wanted = normalize_symbols(symbols)
+    summary = _fetch_history(
+        http, wanted, raw_dir, since=since, now=now, refresh_before=refresh_before, cik_lookup=cik_lookup,
+        delisted_names=delisted_names, require_sic=require_sic,
+    )
+    if not require_sic:
+        return summary
+    no_sic = tuple(s for s in wanted if _saved_without_sec_sic(raw_dir, s))
+    return replace(summary, no_sic=no_sic)
+
+
+def _fetch_history(
+    http: JsonGetter, symbols: Iterable[str], raw_dir: Path, *, since: date, now: datetime,
+    refresh_before: datetime | None, cik_lookup: Mapping[str, frozenset[str]] | None,
+    delisted_names: Mapping[str, str] | None, require_sic: bool,
+) -> HistoryFetchSummary:
     _check_refresh_before(refresh_before)
     wanted = normalize_symbols(symbols)
     delisted = {s.upper(): name for s, name in (delisted_names or {}).items()}
@@ -301,10 +339,12 @@ def fetch_sec_filing_history(
             failed[symbol] = type(exc).__name__
             continue
         document = payload if isinstance(payload, dict) else {}
+        sic = str(document.get("sic") or "")
         _write_json(_raw_path(raw_dir, symbol), {
             "schema": RAW_SCHEMA, "symbol": symbol, "cik": cik,
             "entity_name": str(document.get("name") or title),
-            "sic": str(document.get("sic") or ""), "sic_description": str(document.get("sicDescription") or ""),
+            "sic": sic, "sic_description": str(document.get("sicDescription") or ""),
+            **({SIC_ABSENT_AT_SEC: True} if sic == "" else {}),
             "since": since.isoformat(), "older_pages_read": pages,
             "fetched_at": now.astimezone(timezone.utc).isoformat(), "filings": kept,
             **({} if cik_source is None else {"cik_source": cik_source}),
