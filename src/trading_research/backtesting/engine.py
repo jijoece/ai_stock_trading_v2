@@ -450,12 +450,17 @@ def run_backtest(
         open_equity = pre_entry_equity - intraday_cash + intraday_open_value
         open_daily_fraction = (open_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
         open_drawdown = (open_equity - peak_equity) / peak_equity
-        if current_drawdown <= -config.max_drawdown_fraction:
+        # A breach at the open that a later intraday exit (a target) repaired still counts wherever the engine
+        # acts on opening drawdown: it refuses market-at-open entries and trips the latch. The ledger records
+        # it too, so reports see that breach. Limit-only runs without the latch gate only on `current_drawdown`,
+        # so their ledger (and the v1 golden) is unchanged.
+        opening_breach_counts = uses_next_open or config.drawdown_latch
+        breached = current_drawdown <= -config.max_drawdown_fraction or (
+            opening_breach_counts and open_drawdown <= -config.max_drawdown_fraction
+        )
+        if breached:
             breach_sessions.append(current_date)
-        # The latch also trips on a breach at the open that a later intraday exit (a target) repaired.
-        if config.drawdown_latch and latched_session is None and min(current_drawdown, open_drawdown) <= (
-            -config.max_drawdown_fraction
-        ):
+        if config.drawdown_latch and latched_session is None and breached:
             latched_session = current_date
 
         # Market-at-open orders execute at the open, before any resting limit can trigger, so they are

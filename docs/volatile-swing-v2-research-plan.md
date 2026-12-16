@@ -170,7 +170,8 @@ results stay byte-identical (`tests/unit/test_backtest_engine_golden.py`).
   combined book's slot order holds across entry orders. In a run with
   `next_open` entries, a scheduled exit (a pending signal exit or the time
   exit) sells at the open before an intraday stop is considered, and the
-  `drawdown_latch` also trips on a breach at the open.
+  `drawdown_latch` also trips on a breach at the open. Such a breach is also
+  recorded in `drawdown_breach_sessions` when a later intraday exit repaired it.
   The default stays the limit.
 - Fix entry slippage on clamped limit fills so every entry pays the configured
   slippage. This changes v1 results, so it is opt-in under a new flag and the

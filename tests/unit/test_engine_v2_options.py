@@ -439,6 +439,29 @@ def test_the_latch_trips_on_an_opening_breach_that_an_intraday_target_repairs():
     )
     assert result.drawdown_latched_session == _session(ENTRY_INDEX)
     assert _reasons(result) == {"sig-BBB": "DRAWDOWN_LIMIT", "sig-BBB-later": "DRAWDOWN_LIMIT"}
+    # The breach ledger records the opening breach the target repaired, so reports see it.
+    assert _session(ENTRY_INDEX) in result.drawdown_breach_sessions
+
+
+@pytest.mark.parametrize("drawdown_latch", [False, True])
+def test_breach_ledger_records_an_opening_breach_that_an_intraday_target_repairs(drawdown_latch):
+    # PR 49 review: the same opening breach, repaired intraday by AAA's target, refuses BBB's market-at-open
+    # order. Without the latch the breaker still acted on it, so it must appear in drawdown_breach_sessions.
+    aaa = EntrySignal(
+        signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+        limit_price=D("100"), quantity_hint=D("166"), initial_stop_reference=D("94"), target_reference=D("106"),
+    )
+    rows = {
+        "AAA": [*WARMUP, (99, 107, 98, 100), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    result = _run_many(
+        rows, (aaa, _next_open_signal("BBB")),
+        drawdown_latch=drawdown_latch, max_drawdown_fraction=D("0.001"),
+    )
+    assert _reasons(result) == {"sig-BBB": "DRAWDOWN_LIMIT"}
+    assert _session(ENTRY_INDEX) in result.drawdown_breach_sessions
+    assert result.drawdown_latched_session == (_session(ENTRY_INDEX) if drawdown_latch else None)
 
 
 # -- slippage on a clamped limit --------------------------------------------------------------------
