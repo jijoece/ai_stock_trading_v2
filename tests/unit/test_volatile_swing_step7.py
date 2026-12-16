@@ -456,6 +456,27 @@ def test_sweep_binds_the_unadjusted_price_snapshot_the_universe_screen_reads(wor
     assert max(b.session_date for bars in seen["price_bars"].values() for b in bars) <= IN_SAMPLE[1]
 
 
+def test_sweep_takes_a_raw_snapshot_elsewhere_and_the_v2_screening_profile(world, tmp_path):
+    moved = tmp_path / "unadjusted.json"
+    moved.write_bytes(price_basis_snapshot_path(world["snapshot"]).read_bytes())
+    profile = Path(__file__).resolve().parents[2] / "config" / "screening.volatile_swing_v2.yaml"
+    again = vs7.run_in_sample_sweep(
+        symbols=SYMBOLS, in_sample=IN_SAMPLE, raw_snapshot_path=moved, screening_config_path=profile,
+        **world["common"],
+    )
+    base = world["sweep"]
+    assert again.price_floor_basis == base.price_floor_basis == "raw"
+    assert again.bindings["price_snapshot_hash"] == base.bindings["price_snapshot_hash"]
+    assert again.bindings["strategy_config_sha256"] != base.bindings["strategy_config_sha256"]
+
+    summary = vs7.build_tuning_summary(
+        again.rows, bindings=again.bindings, in_sample=IN_SAMPLE, out_of_sample=OOS,
+        price_floor_basis=again.price_floor_basis,
+    )
+    assert summary["price_floor_basis"] == "raw" and "Price floor basis: raw" in vs7.tuning_markdown(summary)
+    assert "price_floor_basis" not in (vs7.frozen_template(summary) or {})
+
+
 def test_sweep_is_repeatable(world):
     again = vs7.run_in_sample_sweep(symbols=SYMBOLS, in_sample=IN_SAMPLE, **world["common"])
     assert again.rows == world["sweep"].rows and again.bindings == world["sweep"].bindings

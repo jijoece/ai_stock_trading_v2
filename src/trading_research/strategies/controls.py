@@ -43,7 +43,7 @@ PAPER_CAPABLE_RESEARCH_IDS = ("volatile_swing",)
 
 # Research-only strategies. Also outside KNOWN_STRATEGY_IDS. A backtest-only id is parsed separately,
 # must be configured `backtest`, and is refused at load time in any other mode.
-BACKTEST_ONLY_STRATEGY_IDS = ("earnings_gap_intraday",)
+BACKTEST_ONLY_STRATEGY_IDS = ("earnings_gap_intraday", "trend_pullback", "sector_reversal")
 
 
 class StrategyControlsError(ValueError):

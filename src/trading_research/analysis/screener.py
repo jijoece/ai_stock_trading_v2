@@ -27,6 +27,10 @@ from ..models.trading_models import (
 
 DEFAULT_SCREENING_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "screening.yaml"
 
+# Gates a profile may switch off with an explicit null (volatile-swing v2 plan V9). A missing key is still
+# an error, and null anywhere else is refused.
+DISABLEABLE_GATES = ("max_share_price", "max_realized_volatility")
+
 
 class ScreeningConfigError(RuntimeError):
     """The screening configuration is missing, malformed, or out of range."""
@@ -35,7 +39,7 @@ class ScreeningConfigError(RuntimeError):
 @dataclass(frozen=True)
 class ScreeningConfig:
     version: int
-    max_share_price: float
+    max_share_price: float | None
     min_market_cap: float
     min_avg_daily_dollar_volume: float
     min_operating_history_years: float
@@ -48,7 +52,7 @@ class ScreeningConfig:
     max_dilution_share_growth_yoy: float
     min_cash_runway_quarters: float
     earnings_blackout_days: float
-    max_realized_volatility: float
+    max_realized_volatility: float | None
     exclude_recent_halt: bool
     max_bid_ask_spread_bps: float
     max_data_staleness_seconds: float
@@ -62,7 +66,12 @@ class ScreeningConfig:
             "min_cash_runway_quarters", "earnings_blackout_days",
             "max_realized_volatility", "max_bid_ask_spread_bps", "max_data_staleness_seconds",
         ):
-            if getattr(self, name) < 0:
+            value = getattr(self, name)
+            if value is None:
+                if name in DISABLEABLE_GATES:
+                    continue
+                raise ScreeningConfigError(f"screening config {name!r} cannot be null")
+            if value < 0:
                 raise ScreeningConfigError(f"screening config {name!r} must be >= 0")
 
 
@@ -88,10 +97,14 @@ def load_screening_config(path: str | Path | None = None) -> ScreeningConfig:
     missing = required - raw.keys()
     if missing:
         raise ScreeningConfigError(f"screening config missing keys: {sorted(missing)}")
+    # Checked before conversion: bool(None) would silently switch an exclude_* gate off.
+    nulls = sorted(key for key in required - set(DISABLEABLE_GATES) if raw[key] is None)
+    if nulls:
+        raise ScreeningConfigError(f"screening config keys cannot be null: {nulls}")
 
     return ScreeningConfig(
         version=raw["version"],
-        max_share_price=float(raw["max_share_price"]),
+        max_share_price=None if raw["max_share_price"] is None else float(raw["max_share_price"]),
         min_market_cap=float(raw["min_market_cap"]),
         min_avg_daily_dollar_volume=float(raw["min_avg_daily_dollar_volume"]),
         min_operating_history_years=float(raw["min_operating_history_years"]),
@@ -104,7 +117,8 @@ def load_screening_config(path: str | Path | None = None) -> ScreeningConfig:
         max_dilution_share_growth_yoy=float(raw["max_dilution_share_growth_yoy"]),
         min_cash_runway_quarters=float(raw["min_cash_runway_quarters"]),
         earnings_blackout_days=float(raw["earnings_blackout_days"]),
-        max_realized_volatility=float(raw["max_realized_volatility"]),
+        max_realized_volatility=(None if raw["max_realized_volatility"] is None
+                                 else float(raw["max_realized_volatility"])),
         exclude_recent_halt=bool(raw["exclude_recent_halt"]),
         max_bid_ask_spread_bps=float(raw["max_bid_ask_spread_bps"]),
         max_data_staleness_seconds=float(raw["max_data_staleness_seconds"]),
@@ -170,12 +184,13 @@ def screen_candidate(
     gates: list[GateResult] = []
 
     price = mkt.price
-    gates.append(_gate(
-        "max_share_price", price is not None and price <= config.max_share_price,
-        config.max_share_price, price,
-        "price unknown" if price is None else f"price {price} vs cap {config.max_share_price}",
-        _ts(mkt.freshness),
-    ))
+    if config.max_share_price is not None:
+        gates.append(_gate(
+            "max_share_price", price is not None and price <= config.max_share_price,
+            config.max_share_price, price,
+            "price unknown" if price is None else f"price {price} vs cap {config.max_share_price}",
+            _ts(mkt.freshness),
+        ))
 
     mc = mkt.market_cap
     gates.append(_gate(
@@ -285,13 +300,14 @@ def screen_candidate(
     ))
 
     realized_vol = mkt.realized_volatility
-    gates.append(_gate(
-        "max_realized_volatility", realized_vol is not None and realized_vol <= config.max_realized_volatility,
-        config.max_realized_volatility, realized_vol,
-        "realized volatility unknown" if realized_vol is None
-        else f"realized volatility {realized_vol:.2%} vs cap {config.max_realized_volatility:.2%}",
-        _ts(mkt.freshness),
-    ))
+    if config.max_realized_volatility is not None:
+        gates.append(_gate(
+            "max_realized_volatility", realized_vol is not None and realized_vol <= config.max_realized_volatility,
+            config.max_realized_volatility, realized_vol,
+            "realized volatility unknown" if realized_vol is None
+            else f"realized volatility {realized_vol:.2%} vs cap {config.max_realized_volatility:.2%}",
+            _ts(mkt.freshness),
+        ))
 
     if config.exclude_recent_halt:
         flag = mkt.recent_halt

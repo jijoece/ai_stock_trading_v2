@@ -10,6 +10,7 @@ deterministic modules.
 """
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -17,7 +18,13 @@ from decimal import Decimal
 from ..backtesting.configuration import BacktestConfiguration
 from ..backtesting.data_provider import HistoricalDataProvider
 from ..backtesting.engine import run_backtest
-from ..backtesting.models import BacktestError, BacktestResult, EntrySignal, SignalExitRule
+from ..backtesting.models import (
+    SIGNAL_EXIT_FLAGGED_SESSION,
+    BacktestError,
+    BacktestResult,
+    EntrySignal,
+    SignalExitRule,
+)
 from .contracts import StrategySignal, StrategyStatus, derive_strategy_signal_content_id
 from .strategy_metrics import StrategyBacktestMetrics, compute_strategy_metrics
 
@@ -30,6 +37,8 @@ DEFAULT_QUANTITY_HINT = Decimal("1000000")
 SIGNAL_EXIT_PREFIX = "signal_exit:"
 _SMA_EXIT_PREFIX = "close_above_sma_"
 _RANGE_EXIT_CODES = ("range_midpoint", "range_top")
+# Needs peers as well as the symbol's own bars, so the run supplies the sessions (`signal_exit_flags`).
+_FLAGGED_EXIT_CODES = ("relative_return_non_negative",)
 
 
 def signal_exit_rule_from_signal(signal: StrategySignal) -> SignalExitRule | None:
@@ -54,6 +63,8 @@ def signal_exit_rule_from_signal(signal: StrategySignal) -> SignalExitRule | Non
         if level is None or level <= 0:
             raise BacktestError(f"signal exit code {codes[0]!r} needs a positive exit_level factor")
         return SignalExitRule(kind="close_at_or_above_level", level=Decimal(repr(float(level))))
+    if name in _FLAGGED_EXIT_CODES:
+        return SignalExitRule(kind=SIGNAL_EXIT_FLAGGED_SESSION)
     raise BacktestError(f"unknown signal exit code {codes[0]!r}")
 
 
@@ -97,6 +108,7 @@ def run_strategy_backtest(
     *, strategy_id: str, signals: tuple[StrategySignal, ...], configuration: BacktestConfiguration,
     data_provider: HistoricalDataProvider, regime_by_date: dict | None = None, conn=None,
     run_context: dict | None = None, history_start: date | None = None, preserve_signal_order: bool = False,
+    signal_exit_flags: Mapping[str, Collection[date]] | None = None,
 ) -> StrategyBacktestResult:
     """Backtest one strategy's ELIGIBLE signals on the shared engine.
 
@@ -127,7 +139,7 @@ def run_strategy_backtest(
     result = run_backtest(
         configuration=configuration, data_provider=data_provider, signals=entry_signals, conn=conn,
         strategy_id=strategy_id, strategy_version=strategy_version, strategy_config_hash=strategy_config_hash,
-        run_context=run_context, history_start=history_start,
+        run_context=run_context, history_start=history_start, signal_exit_flags=signal_exit_flags,
     )
     metrics = compute_strategy_metrics(result, entry_signals, regime_by_date=regime_by_date)
     return StrategyBacktestResult(strategy_id=strategy_id, backtest_result=result, metrics=metrics)

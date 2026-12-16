@@ -5,6 +5,10 @@
 (offline) writes the date-only CSV that `sweep` and `oos` take as `--earnings-csv`. Symbols come from the
 snapshot, so the CSV covers exactly the symbols the backtest can trade. See
 docs/runbooks/strategy-backtesting.md, "Earnings dates". Research only, not financial advice.
+
+Opt-in `fetch` flags for volatile-swing v2: `--delisted-cik-lookup PATH` (with `--assets-csv`) fetches
+delisted symbols by an exact, unique entity-name match and prints a `cik_match` report; `--sic-out PATH`
+writes each symbol's SIC code.
 """
 from __future__ import annotations
 
@@ -19,10 +23,12 @@ from typing import Any
 
 from ..evidence_providers import sec_earnings_dates as sec
 from ..evidence_providers.earnings_export import EarningsExportError
+from ..evidence_providers.sec_cik_lookup import CikLookupError, load_cik_lookup
 from ..strategies.earnings_dates import load_report_dates_csv
 from ..strategies.earnings_surprise import EarningsSurpriseError
 from .alpaca_history import read_snapshot
 from .models import BacktestError
+from .sector_data import load_sector_csv
 from .volatile_swing_step7 import BENCHMARK, candidate_symbols
 from .volatile_universe import load_asset_meta
 
@@ -55,6 +61,11 @@ def _parse(argv: Sequence[str] | None) -> argparse.Namespace:
     fetch.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     fetch.add_argument("--since", type=date.fromisoformat, default=DEFAULT_SINCE)
     fetch.add_argument("--refresh-before", type=date.fromisoformat, default=None)
+    fetch.add_argument(
+        "--delisted-cik-lookup", type=Path, default=None,
+        help="SEC cik-lookup-data.txt: fetch delisted symbols the ticker index lacks (needs --assets-csv)",
+    )
+    fetch.add_argument("--sic-out", type=Path, default=None, help="also write symbol,cik,sic,... to this CSV")
     build = sub.add_parser("build", help="offline: write the date-only earnings CSV from saved SEC history")
     build.add_argument("--snapshot", required=True)
     build.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
@@ -80,6 +91,13 @@ def main(argv: Sequence[str] | None = None, *, http_client=None, sec_user_agent:
     try:
         symbols = _symbols(args)
         if args.command == "fetch":
+            cik_lookup, delisted_names = None, None
+            if args.delisted_cik_lookup is not None:
+                if args.assets_csv is None:
+                    return _err("INVALID_ARGUMENT", "--delisted-cik-lookup needs --assets-csv (names and statuses)")
+                meta = load_asset_meta(args.assets_csv)
+                delisted_names = {s: meta[s].name for s in symbols if meta[s].status == "inactive"}
+                cik_lookup = load_cik_lookup(args.delisted_cik_lookup)
             if http_client is None:
                 if sec_user_agent is None:
                     from ..evidence_providers.config import load_evidence_provider_config
@@ -98,8 +116,13 @@ def main(argv: Sequence[str] | None = None, *, http_client=None, sec_user_agent:
                                tzinfo=timezone.utc) if args.refresh_before else None)
             summary = sec.fetch_sec_filing_history(
                 http_client, symbols, args.raw_dir, since=args.since, now=now, refresh_before=cutoff,
+                cik_lookup=cik_lookup, delisted_names=delisted_names, require_sic=args.sic_out is not None,
             )
-            _print({"mode": "fetch", "symbols": len(symbols), **summary.as_dict()})
+            sic: dict[str, Any] = {}
+            if args.sic_out is not None:
+                rows_written = sec.write_sic_csv(args.raw_dir, symbols, args.sic_out, validate=load_sector_csv)
+                sic = {"sic_out": str(args.sic_out), "sic_rows": rows_written}
+            _print({"mode": "fetch", "symbols": len(symbols), **summary.as_dict(), **sic})
             return 0 if summary.complete else 3
         rows, summary = sec.build_earnings_dates(args.raw_dir, symbols, start=args.since, end=args.end,
                                                  today=now.date())
@@ -112,7 +135,7 @@ def main(argv: Sequence[str] | None = None, *, http_client=None, sec_user_agent:
             "note": "Symbols without a file or without an Item 2.02 8-K get no row and stay uncovered (no entries).",
         })
         return 0
-    except (EarningsExportError, EarningsSurpriseError) as exc:
+    except (EarningsExportError, EarningsSurpriseError, CikLookupError) as exc:
         return _err("EARNINGS_DATES_ERROR", str(exc))
     except BacktestError as exc:
         return _err("BACKTEST_ERROR", str(exc))

@@ -412,6 +412,185 @@ jq '.gate' reports/volatile-swing-oos/volatile-swing-oos-report.json
 (`frozen_parameters_commit`), parameters (`config_id`), OOS run ID, trades, expectancy,
 Sharpe, max drawdown, random-entry p95 Sharpe and the verdict.
 
+## volatile_swing v2 data inputs (opt-in)
+
+Data options for the [v2 research plan](../volatile-swing-v2-research-plan.md). All are off by
+default. Use a separate `--raw-dir` and `--out` so the v1 earnings CSV, which a v1 frozen file binds
+by SHA-256, is not rebuilt.
+
+```bash
+# OPERATOR ONLY, network. Get cik-lookup-data.txt from SEC EDGAR first (the fetch does not download it;
+# the download command is in the v2 sweep section below).
+.venv/bin/python3 scripts/volatile_swing_earnings.py fetch --assets-csv data/alpaca-assets.csv \
+  --raw-dir data/raw/v2 --delisted-cik-lookup data/raw/cik-lookup-data.txt --sic-out data/volatile-swing-sic.csv
+.venv/bin/python3 scripts/volatile_swing_earnings.py build --raw-dir data/raw/v2 \
+  --snapshot data/backtests/volatile-swing.snapshot.json --end "$FREEZE_DATE" \
+  --out data/volatile-swing-v2-earnings.csv
+```
+
+- **Delisted CIKs (V3).** A delisted symbol that `company_tickers.json` lacks is fetched only when
+  its normalized asset name matches entity names with exactly one CIK. The printed `cik_match` counts
+  matches by kind and by active/delisted; unmatched symbols stay uncovered. The flag needs `--assets-csv`.
+- **SIC codes (V2).** `--sic-out` writes `symbol,cik,sic,sic_description,captured_at` under a
+  version line. Sectors are the first two digits: a current classification applied historically.
+  Saved files without a SIC code are fetched again.
+- **Raw price floor (V7).** `volatile_swing_step7.py fetch`, `sweep` and `oos` accept `--raw-snapshot`
+  to name the unadjusted snapshot (default `<name>.raw.json`). Reports state `price_floor_basis`.
+  The v2 sweep and holdout screen the `$10` floor and the 20-session dollar volume on those
+  unadjusted bars, the dollar thresholds on what each session traded (the screen's "Price basis"
+  rule since the PR 47 review); history, ATR, signals and fills keep the split-adjusted bars.
+- **Screening profile (V9).** `config/screening.volatile_swing_v2.yaml` disables the price and
+  volatility caps (null). `sweep` and `oos` take it as `--screening-config`; `oos` must use the same
+  profile as the sweep it was frozen from.
+
+## volatile swing v2: sweep, freeze and single holdout
+
+**Every step in this section is operator-run. Claude does not run any of them**: two steps use
+the network (one with credentials), the sweep and the holdout decide the candidates' fate, and
+committing the freeze is the operator's act. The tooling is
+`trading_research.backtesting.volatile_swing_v2` (entry `scripts/volatile_swing_v2.py`). It reuses
+the snapshot loader, committed-file check and run-once ledger of the v1 Step 5 tooling and leaves
+the v1 commands, frozen file and ledger unchanged. Plan:
+[`../volatile-swing-v2-research-plan.md`](../volatile-swing-v2-research-plan.md). Research output
+only, not financial advice.
+
+Windows: in-sample within 2018-01-01 to 2023-12-31; holdout from 2024-01-01 to the freeze date.
+
+**Before you start:** commit every change under `src/` and `scripts/`. The sweep records the code
+commit, and writes no freeze template from uncommitted code. The holdout refuses to run if anything
+under those two directories differs from that commit, so a code fix after the sweep means a new
+sweep and freeze.
+
+```bash
+export FREEZE_DATE=YYYY-MM-DD    # the closed session that ends the holdout window
+```
+
+**(a) Raw and split-adjusted snapshots** (OPERATOR ONLY, credentialed Alpaca market-data GET; no
+broker or order endpoint; reads `ALPACA_MARKET_DATA_API_KEY` / `ALPACA_MARKET_DATA_API_SECRET`).
+One fetch writes both: split-adjusted bars for signals and fills, raw bars for the universe
+screen's price and dollar-volume rules. It never overwrites a file.
+
+```bash
+.venv/bin/python3 scripts/volatile_swing_step7.py fetch \
+  --assets-csv data/alpaca-assets.csv \
+  --snapshot data/backtests/volatile-swing-v2.snapshot.json \
+  --raw-snapshot data/backtests/volatile-swing-v2.snapshot.raw.json \
+  --start 2018-01-01 --freeze-date "$FREEZE_DATE"
+```
+
+**(b) Earnings and sector CSVs** (OPERATOR ONLY, SEC EDGAR over the network). Download SEC's
+entity-name index for the delisted CIK match, with your own contact address in `SEC_CONTACT`
+(SEC requires one). `fetch` resumes: rerun it until it exits `0` with `complete: true`. `build`
+is offline. Details are in "volatile_swing v2 data inputs" above.
+
+```bash
+mkdir -p data/raw
+curl --fail --compressed -A "$SEC_CONTACT" -o data/raw/cik-lookup-data.txt \
+  https://www.sec.gov/Archives/edgar/cik-lookup-data.txt
+.venv/bin/python3 scripts/volatile_swing_earnings.py fetch --assets-csv data/alpaca-assets.csv \
+  --raw-dir data/raw/v2 --delisted-cik-lookup data/raw/cik-lookup-data.txt \
+  --sic-out data/volatile-swing-sic.csv
+.venv/bin/python3 scripts/volatile_swing_earnings.py build --raw-dir data/raw/v2 \
+  --snapshot data/backtests/volatile-swing-v2.snapshot.json --end "$FREEZE_DATE" \
+  --out data/volatile-swing-v2-earnings.csv
+```
+
+**(c) In-sample sweep** (offline). It runs the 12 registered variants, each under its own screening
+profile: 8 candidate variants (`trend_pullback` and `sector_reversal`, `atr_{top20,none}` x
+`{limit,next_open}`) and 4 negative controls (`control.A_rsi15_sma5.{v1,v2}profile.{limit,next_open}`).
+No bar after the in-sample end is read. Each variant gets 200 seeded random-entry runs
+(`sector_reversal` also the raw-loser control), base costs (10 bps per side, stop exits 2x) and
+stress costs (20 / 40), diagnostics and the plan section 7 development gate. All variants,
+controls included, use the 10% drawdown breaker (not latched) and charge slippage on clamped limit
+fills, so control figures differ from the v1 sweep's. Expect a long run.
+
+```bash
+.venv/bin/python3 scripts/volatile_swing_v2.py sweep \
+  --snapshot data/backtests/volatile-swing-v2.snapshot.json \
+  --raw-snapshot data/backtests/volatile-swing-v2.snapshot.raw.json \
+  --asset-csv data/alpaca-assets.csv \
+  --earnings-csv data/volatile-swing-v2-earnings.csv \
+  --sector-csv data/volatile-swing-sic.csv \
+  --freeze-date "$FREEZE_DATE" \
+  --trials-path data/research/volatile-swing-v2-trials.jsonl \
+  --report-dir reports/volatile-swing-v2 \
+  --seed 20240101
+git add data/research/volatile-swing-v2-trials.jsonl
+git commit -m "Record the volatile-swing v2 in-sample sweep"
+```
+
+The trial ledger gets one line per variant run (`in_sample`, or `diagnostic` for controls),
+including failed and abandoned runs. Commit it after every run. `--variant ID` (repeatable) runs a
+subset, for diagnosis; a subset never yields a freeze template.
+
+Each variant is also rerun with the earnings guard widened by 2 sessions on each side (plan R2). The
+report shows those figures beside the base ones; they never enter the gate or the winner choice.
+
+**(c2) v1 Setup B diagnostic** (offline, in-sample only; plan R1). The sweep's controls give the v1
+Setup A funnel under both entry orders; this gives Setup B (`B_frac0.20_midpoint`, v1 screening
+profile, the sweep's measurement settings). It is not a registered variant: no gate, winner, ledger
+line or freeze. It writes `volatile-swing-v2-setup-b-diagnostic.json` and `.md`. Use the funnel to
+decide candidate C3 and record the finding in the plan.
+
+```bash
+.venv/bin/python3 scripts/volatile_swing_v2.py setup-b-diagnostic \
+  --snapshot data/backtests/volatile-swing-v2.snapshot.json \
+  --raw-snapshot data/backtests/volatile-swing-v2.snapshot.raw.json \
+  --asset-csv data/alpaca-assets.csv \
+  --earnings-csv data/volatile-swing-v2-earnings.csv \
+  --report-dir reports/volatile-swing-v2
+```
+
+The report is `volatile-swing-v2-sweep.json` and `.md`. Per candidate, the winner is the variant
+with the highest in-sample Sharpe **among those that pass the development gate**. If none passes,
+there is no winner. If neither candidate has one, no template is written and the holdout stays
+closed: record that in plan section 6.
+
+**(d) Commit the freeze.** `volatile-swing-v2-frozen.template.json` holds the code commit, the data
+hashes, each winner's parameters and configuration hash, the control seed and both gates. When both
+candidates have a winner it defines **one combined book**: one 6-position limit and one risk budget.
+After each session, slots go to every `trend_pullback` signal in its own rank order (lowest
+RSI(2), then symbol), then every `sector_reversal` signal (weakest relative return, then symbol).
+Each signal keeps its variant's entry order, and a symbol already held is rejected. Do not edit the
+file; an edited gate, window or variant setting is refused.
+
+```bash
+cp reports/volatile-swing-v2/volatile-swing-v2-frozen.template.json config/volatile-swing-v2-frozen.json
+git add config/volatile-swing-v2-frozen.json
+git commit -m "Freeze volatile-swing v2 before the holdout"
+.venv/bin/python3 scripts/volatile_swing_v2.py check-freeze \
+  --frozen-params config/volatile-swing-v2-frozen.json
+```
+
+`check-freeze` fails unless the file is tracked with no staged or unstaged change and the code
+matches the frozen commit; `holdout` applies the same rules.
+
+**(e) The single holdout.** Variants, window, equity and control seed come only from the frozen
+file. A snapshot, CSV, symbol set, strategy setting or screening profile that differs from the
+frozen one is refused. Each candidate is reserved in
+`config/volatile-swing-v2-frozen.oos-ledger.json` before the run. There is one run per candidate:
+once committed, any further run is refused, including a later freeze that names another of its
+variants. A `pending` entry (an interrupted run) is completed only by the identical run. The gate
+is the v1 plan's section 6 gate: at least 100 trades, positive expectancy after costs, Sharpe above
+SPY and above the random-entry p95, maximum drawdown at most 20%, no stale marks.
+
+```bash
+.venv/bin/python3 scripts/volatile_swing_v2.py holdout \
+  --frozen-params config/volatile-swing-v2-frozen.json \
+  --snapshot data/backtests/volatile-swing-v2.snapshot.json \
+  --raw-snapshot data/backtests/volatile-swing-v2.snapshot.raw.json \
+  --asset-csv data/alpaca-assets.csv \
+  --earnings-csv data/volatile-swing-v2-earnings.csv \
+  --sector-csv data/volatile-swing-sic.csv \
+  --trials-path data/research/volatile-swing-v2-trials.jsonl \
+  --report-dir reports/volatile-swing-v2-holdout
+git add config/volatile-swing-v2-frozen.oos-ledger.json data/research/volatile-swing-v2-trials.jsonl
+git commit -m "Record the volatile-swing v2 holdout"
+```
+
+Record the result, pass or fail, in plan section 6. A failure stays a failure: no retuning on 2024
+onward. Nothing here changes any strategy's mode or activation stage.
+
 ## Snapshot files
 
 Keep snapshots local: they are Alpaca market data and this repository is public.

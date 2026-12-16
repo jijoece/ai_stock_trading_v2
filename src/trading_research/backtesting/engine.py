@@ -3,10 +3,21 @@
 Signals are generated after a close and become eligible only on the next
 session. Positions that existed at a bar's open are checked against that
 bar's range. If stop and favorable exits are both touched, the stop wins.
+
+A `next_open` (market-at-open) entry is decided on the book as it stood at the open:
+it cannot use a slot, cash or equity that an exit later in that session released,
+and it is admitted before any same-session limit entry, whose fill depends on the
+session's low. It still keeps the slot order: every higher-ranked limit entry for a
+symbol not held at the open counts as a taken slot, whether or not it later fills.
+Bought at the open, it then holds the rest of its entry bar, so its stop, partial
+profit and target can trigger that same session. In a run that uses `next_open`, a
+scheduled exit (a pending signal exit or the time exit) sells at the open before an
+intraday stop is considered, so the slot it frees is known at the open.
 """
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_FLOOR, Decimal
@@ -15,10 +26,12 @@ from ..analysis.indicators import OHLCBar, average_true_range, atr_risk_levels
 from ..evidence_providers.economic_calendar import evaluate_economic_event_blackout
 from ..hashing import ConfigHashError, hash_config
 from ..paper_books.lifecycle_state import calculate_partial_close_quantity
-from .configuration import BacktestConfiguration
+from .configuration import (
+    ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE, ENTRY_ORDER_NEXT_OPEN, BacktestConfiguration,
+)
 from .data_provider import HistoricalDataProvider
 from .models import (
-    BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
+    SIGNAL_EXIT_FLAGGED_SESSION, BacktestDailyState, BacktestError, BacktestFill, BacktestResult,
     EntrySignal, HistoricalBar, SignalExitRule, signal_exit_holds,
 )
 from .reports import build_report
@@ -64,6 +77,8 @@ def _signal_row(signal: EntrySignal) -> dict:
     # Likewise only a ranked signal gains this key: the rank changes which signal fills a contested slot.
     if signal.entry_priority is not None:
         row["entry_priority"] = signal.entry_priority
+    if signal.entry_order is not None:
+        row["entry_order"] = signal.entry_order
     return row
 
 
@@ -95,6 +110,12 @@ def _non_default_engine_options(config: BacktestConfiguration) -> dict:
         options["max_symbol_equity_fraction"] = config.max_symbol_equity_fraction
     if config.stop_slippage_multiplier != Decimal("1"):
         options["stop_slippage_multiplier"] = config.stop_slippage_multiplier
+    if config.entry_order != ENTRY_ORDER_LIMIT_AT_SIGNAL_CLOSE:
+        options["entry_order"] = config.entry_order
+    if config.entry_slippage_on_clamped_limit:
+        options["entry_slippage_on_clamped_limit"] = True
+    if config.drawdown_latch:
+        options["drawdown_latch"] = True
     return options
 
 
@@ -177,10 +198,14 @@ def run_backtest(
     strategy_id: str | None = None, strategy_version: str | None = None,
     strategy_config_hash: str | None = None, run_context: dict | None = None,
     history_start: date | None = None,
+    signal_exit_flags: Mapping[str, Collection[date]] | None = None,
 ) -> BacktestResult:
     """`history_start`, when given, loads bars from that earlier date so indicators (ATR) have the
     warm-up history they need, while sessions, daily states and the benchmark return still cover only
-    `configuration.start_date..end_date`. Omitted, the run behaves exactly as before."""
+    `configuration.start_date..end_date`. Omitted, the run behaves exactly as before.
+
+    `signal_exit_flags` (symbol -> sessions on whose close the exit holds) decides `flagged_session`
+    signal exits and is required when any signal carries one. It is part of the run identity."""
     config = configuration
     if history_start is not None and history_start > config.start_date:
         raise BacktestError("history_start must not be after the configuration start_date")
@@ -204,6 +229,23 @@ def run_backtest(
     # (the legacy default) the identity is unchanged.
     if history_start is not None:
         identity["history_start"] = history_start.isoformat()
+    exit_flags: dict[str, frozenset[date]] = {}
+    if signal_exit_flags is not None:
+        exit_flags = {symbol: frozenset(signal_exit_flags.get(symbol, ())) for symbol in config.symbols}
+        digest = hashlib.sha256()
+        for symbol in sorted(exit_flags):
+            days = ",".join(day.isoformat() for day in sorted(exit_flags[symbol]))
+            digest.update(f"{symbol}:{days};".encode())
+        identity["signal_exit_flags"] = digest.hexdigest()
+    elif any(s.signal_exit is not None and s.signal_exit.kind == SIGNAL_EXIT_FLAGGED_SESSION for s in signals):
+        raise BacktestError("signals carry a flagged_session exit but no signal_exit_flags were given")
+    # Market-at-open entries changed semantics (open-time admission, entry-day stops, scheduled exits sold at
+    # the open before the stop). Only runs that use them gain this key, so limit-only run IDs are unchanged.
+    uses_next_open = config.entry_order == ENTRY_ORDER_NEXT_OPEN or any(
+        s.entry_order == ENTRY_ORDER_NEXT_OPEN for s in signals
+    )
+    if uses_next_open:
+        identity["next_open_semantics"] = "open-snapshot-entry-day-stop-scheduled-open-exits"
     input_hash = hash_config(identity)
     run_id = "backtest-" + hashlib.sha256(input_hash.encode()).hexdigest()[:32]
     final_as_of = datetime.combine(config.end_date, time(23, 59, 59), tzinfo=timezone.utc)
@@ -249,6 +291,7 @@ def run_backtest(
     fills: list[BacktestFill] = []
     daily_states: list[BacktestDailyState] = []
     breach_sessions: list[date] = []
+    latched_session: date | None = None  # only ever set under `drawdown_latch`
     unresolved: list[str] = []
     previous_closes: dict[str, Decimal] = {}
 
@@ -260,7 +303,11 @@ def run_backtest(
 
     def rule_holds_on(rule: SignalExitRule, symbol: str, session: date) -> bool:
         index = bar_positions[symbol].get(session)
-        return index is not None and signal_exit_holds(rule, bars_by_symbol[symbol], index)
+        if index is None:
+            return False
+        if rule.kind == SIGNAL_EXIT_FLAGGED_SESSION:
+            return session in exit_flags.get(symbol, ())
+        return signal_exit_holds(rule, bars_by_symbol[symbol], index)
 
     def mark_equity(date_value, price_kind: str = "close") -> tuple[Decimal, Decimal]:
         market_value = Decimal("0")
@@ -274,8 +321,83 @@ def run_backtest(
             unrealized += position.quantity * (price - position.entry_price)
         return cash + market_value, unrealized
 
+    # Intraday bookkeeping for `next_open` entries, reset every session. A market-at-open entry is decided at
+    # the open, so it must not use a slot, cash or equity released by an exit later in that session (a stop
+    # touched intraday, a partial profit or a target). Exits at the open (stop gap, a pending signal exit, the
+    # time exit) happened before it and do count. Limit entries ignore these and keep the legacy behaviour.
+    intraday_closed: set[str] = set()
+    intraday_cash = Decimal("0")  # net proceeds of this session's intraday sells
+    intraday_open_value = Decimal("0")  # the same shares marked at this session's open
+
+    def sell_intraday(
+        position: _Position, quantity: Decimal, price: Decimal, reason: str, order_suffix: str,
+        bar: HistoricalBar, current_date: date,
+    ) -> None:
+        nonlocal cash, realized, intraday_cash, intraday_open_value
+        cash_before = cash
+        cash, realized = _sell(
+            position=position, quantity=quantity, price=price, reason=reason, market_date=current_date,
+            cash=cash, realized_pnl=realized, fills=fills, order_suffix=order_suffix, config=config,
+        )
+        intraday_cash += cash - cash_before
+        intraday_open_value += quantity * bar.open
+        if position.quantity == 0:
+            intraday_closed.add(position.symbol)
+            del positions[position.symbol]
+
+    def hold_through_bar(symbol: str, position: _Position, bar: HistoricalBar, current_date: date) -> None:
+        """The position survived the bar's open and its stop: judge its close-based exit, then partial
+        profit, the target and the trailing stop, in that order."""
+        # Judge the close-based exit now; it executes at the next open.
+        if position.signal_exit is not None and rule_holds_on(position.signal_exit, symbol, current_date):
+            position.signal_exit_pending = True
+
+        risk_per_share = position.entry_price - (
+            position.entry_price - position.entry_atr * config.initial_stop_multiple
+        )
+        high_r = (bar.high - position.entry_price) / risk_per_share
+        partial = None
+        if config.partial_profit.enabled:
+            for stage in config.partial_profit.stages:
+                if stage.stage > position.partial_stage and high_r >= stage.trigger_r_multiple:
+                    quantity = calculate_partial_close_quantity(
+                        original_quantity=position.original_quantity,
+                        close_fraction=stage.close_fraction,
+                        available_unreserved_quantity=position.quantity,
+                        current_remaining_quantity=position.quantity,
+                        minimum_remaining_quantity=config.partial_profit.minimum_remaining_quantity,
+                    )
+                    partial = (stage, quantity)
+                    break
+        if partial is not None:
+            stage, quantity = partial
+            position.partial_stage = stage.stage
+            if quantity > 0:
+                trigger_price = position.entry_price + risk_per_share * stage.trigger_r_multiple
+                sell_intraday(position, quantity, trigger_price, "PARTIAL_PROFIT", f"partial-{stage.stage}", bar, current_date)
+                return
+            unresolved.append(f"{current_date}:{symbol}:PARTIAL_STAGE_ZERO_SHARES:{stage.stage}")
+
+        if position.target is not None and bar.high >= position.target:
+            sell_intraday(position, position.quantity, position.target, "FINAL_TARGET", "target", bar, current_date)
+            return
+
+        if not config.trailing_stop:
+            return  # opt-in: the initial stop is never ratcheted
+        position.highest = max(position.highest, bar.high)
+        history = [item for item in bars_by_symbol[symbol] if item.session_date <= current_date]
+        atr = average_true_range(tuple(
+            OHLCBar(item.session_date, item.high, item.low, item.close) for item in history
+        ), period=config.atr_period)
+        if atr is not None:
+            candidate = position.highest - atr * config.initial_stop_multiple
+            position.stop = max(position.stop, candidate)
+
     for current_date in sessions:
         start_equity, _ = mark_equity(current_date, "open")
+        intraday_closed.clear()
+        intraday_cash = Decimal("0")
+        intraday_open_value = Decimal("0")
 
         # Existing positions own the entire current bar and are evaluated
         # before any next-session entries are created.
@@ -290,6 +412,12 @@ def run_backtest(
             exit_price = None
             if bar.open <= position.stop:
                 reason, exit_price = "STOP_GAP", bar.open
+            elif uses_next_open and position.signal_exit_pending:
+                # A run with market-at-open entries sells a scheduled exit at the open, before the session
+                # low exists, so its freed slot and proceeds never depend on a later price.
+                reason, exit_price = "SIGNAL_EXIT", bar.open
+            elif uses_next_open and held_sessions >= position.maximum_holding_sessions:
+                reason, exit_price = "MAXIMUM_HOLDING_PERIOD", bar.open
             elif bar.low <= position.stop:
                 reason, exit_price = "HARD_OR_TRAILING_STOP", position.stop
             elif position.signal_exit_pending:
@@ -300,6 +428,10 @@ def run_backtest(
 
             if reason is not None:
                 assert exit_price is not None
+                if reason == "HARD_OR_TRAILING_STOP":
+                    # Touched intraday, after the open: tracked so market-at-open entries cannot reuse it.
+                    sell_intraday(position, position.quantity, exit_price, reason, reason, bar, current_date)
+                    continue
                 cash, realized = _sell(
                     position=position, quantity=position.quantity, price=exit_price, reason=reason,
                     market_date=current_date, cash=cash, realized_pnl=realized, fills=fills,
@@ -308,87 +440,87 @@ def run_backtest(
                 del positions[symbol]
                 continue
 
-            # The position survives this bar: judge its close-based exit now; it executes at the next open.
-            if position.signal_exit is not None and rule_holds_on(position.signal_exit, symbol, current_date):
-                position.signal_exit_pending = True
-
-            risk_per_share = position.entry_price - (
-                position.entry_price - position.entry_atr * config.initial_stop_multiple
-            )
-            high_r = (bar.high - position.entry_price) / risk_per_share
-            partial = None
-            if config.partial_profit.enabled:
-                for stage in config.partial_profit.stages:
-                    if stage.stage > position.partial_stage and high_r >= stage.trigger_r_multiple:
-                        quantity = calculate_partial_close_quantity(
-                            original_quantity=position.original_quantity,
-                            close_fraction=stage.close_fraction,
-                            available_unreserved_quantity=position.quantity,
-                            current_remaining_quantity=position.quantity,
-                            minimum_remaining_quantity=config.partial_profit.minimum_remaining_quantity,
-                        )
-                        partial = (stage, quantity)
-                        break
-            if partial is not None:
-                stage, quantity = partial
-                position.partial_stage = stage.stage
-                if quantity > 0:
-                    trigger_price = position.entry_price + risk_per_share * stage.trigger_r_multiple
-                    cash, realized = _sell(
-                        position=position, quantity=quantity, price=trigger_price,
-                        reason="PARTIAL_PROFIT", market_date=current_date, cash=cash,
-                        realized_pnl=realized, fills=fills, order_suffix=f"partial-{stage.stage}", config=config,
-                    )
-                    if position.quantity == 0:
-                        del positions[symbol]
-                    continue
-                unresolved.append(f"{current_date}:{symbol}:PARTIAL_STAGE_ZERO_SHARES:{stage.stage}")
-
-            if symbol not in positions:
-                continue
-            if position.target is not None and bar.high >= position.target:
-                cash, realized = _sell(
-                    position=position, quantity=position.quantity, price=position.target,
-                    reason="FINAL_TARGET", market_date=current_date, cash=cash,
-                    realized_pnl=realized, fills=fills, order_suffix="target", config=config,
-                )
-                del positions[symbol]
-                continue
-
-            if not config.trailing_stop:
-                continue  # opt-in: the initial stop is never ratcheted
-            position.highest = max(position.highest, bar.high)
-            history = [item for item in bars_by_symbol[symbol] if item.session_date <= current_date]
-            atr = average_true_range(tuple(
-                OHLCBar(item.session_date, item.high, item.low, item.close) for item in history
-            ), period=config.atr_period)
-            if atr is not None:
-                candidate = position.highest - atr * config.initial_stop_multiple
-                position.stop = max(position.stop, candidate)
+            hold_through_bar(symbol, position, bar, current_date)
 
         pre_entry_equity, _ = mark_equity(current_date, "open")
         daily_fraction = (pre_entry_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
         current_drawdown = (pre_entry_equity - peak_equity) / peak_equity
-        if current_drawdown <= -config.max_drawdown_fraction:
+        # The book as it stood at the open, before this session's intraday exits: market-at-open entries
+        # are sized and admitted on it.
+        open_equity = pre_entry_equity - intraday_cash + intraday_open_value
+        open_daily_fraction = (open_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
+        open_drawdown = (open_equity - peak_equity) / peak_equity
+        # A breach at the open that a later intraday exit (a target) repaired still counts wherever the engine
+        # acts on opening drawdown: it refuses market-at-open entries and trips the latch. The ledger records
+        # it too, so reports see that breach. Limit-only runs without the latch gate only on `current_drawdown`,
+        # so their ledger (and the v1 golden) is unchanged.
+        opening_breach_counts = uses_next_open or config.drawdown_latch
+        breached = current_drawdown <= -config.max_drawdown_fraction or (
+            opening_breach_counts and open_drawdown <= -config.max_drawdown_fraction
+        )
+        if breached:
             breach_sessions.append(current_date)
+        if config.drawdown_latch and latched_session is None and breached:
+            latched_session = current_date
 
-        for signal in eligible_signals.get(current_date, []):
-            if signal.symbol in positions:
+        # Market-at-open orders execute at the open, before any resting limit can trigger, so they are
+        # admitted first: whether a limit fills depends on the session's low, which an opening decision must
+        # not see. The slot order still holds: a market-at-open order counts every higher-ranked limit order
+        # for a symbol not held at the open as a taken slot, filled or not, so it never displaces one. A
+        # higher-ranked limit order for the same symbol claims that symbol the same way, so the lower-ranked
+        # market-at-open order for it is refused as already open. The sort is stable, so a book with one
+        # entry order keeps its legacy processing order.
+        ranked_signals = eligible_signals.get(current_date, [])
+        held_at_open = positions.keys() | intraday_closed
+        limits_ahead: set[str] = set()
+        reserved_ahead: dict[int, frozenset[str]] = {}
+        symbol_claimed_ahead: set[int] = set()
+        for signal in ranked_signals:
+            if (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN:
+                reserved_ahead[id(signal)] = frozenset(limits_ahead)
+                if signal.symbol in limits_ahead:
+                    symbol_claimed_ahead.add(id(signal))
+            elif signal.symbol not in held_at_open:
+                limits_ahead.add(signal.symbol)
+        session_signals = sorted(
+            ranked_signals, key=lambda item: (item.entry_order or config.entry_order) != ENTRY_ORDER_NEXT_OPEN,
+        )
+        for signal in session_signals:
+            market_entry = (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN
+            if (
+                signal.symbol in positions
+                or (market_entry and signal.symbol in intraday_closed)
+                or id(signal) in symbol_claimed_ahead
+            ):
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})
                 continue
-            if config.max_open_positions is not None and len(positions) >= config.max_open_positions:
+            # A reserved symbol already bought this session (by a market-at-open order) is counted once, as held.
+            held = len(positions) + (
+                len((intraday_closed | reserved_ahead[id(signal)]) - positions.keys()) if market_entry else 0
+            )
+            if config.max_open_positions is not None and held >= config.max_open_positions:
                 rejected.append({
                     "signal_id": signal.signal_id, "reason": "MAX_OPEN_POSITIONS", "market_date": current_date,
                 })
                 continue
-            if daily_fraction <= -config.max_daily_loss_fraction:
+            if (open_daily_fraction if market_entry else daily_fraction) <= -config.max_daily_loss_fraction:
                 rejected.append({
                     "signal_id": signal.signal_id, "reason": "DAILY_LOSS_LIMIT", "market_date": current_date,
                 })
                 continue
-            if current_drawdown <= -config.max_drawdown_fraction:
-                # The date lets reports tell blocked periods from resumed ones: the breaker re-reads
-                # opening drawdown every session and does not latch.
+            if market_entry:
+                # A latch set this session came from intraday losses, after the open.
+                drawdown_blocked = (
+                    (latched_session is not None and latched_session < current_date)
+                    or open_drawdown <= -config.max_drawdown_fraction
+                )
+            else:
+                drawdown_blocked = (
+                    latched_session is not None or current_drawdown <= -config.max_drawdown_fraction
+                )
+            if drawdown_blocked:
+                # The date lets reports tell blocked periods from resumed ones: by default the breaker
+                # re-reads opening drawdown every session; only `drawdown_latch` keeps it tripped.
                 rejected.append({
                     "signal_id": signal.signal_id, "reason": "DRAWDOWN_LIMIT", "market_date": current_date,
                 })
@@ -402,7 +534,11 @@ def run_backtest(
                 rejected.append({"signal_id": signal.signal_id, "reason": "ECONOMIC_EVENT_BLACKOUT"})
                 continue
             bar = bar_maps[signal.symbol].get(current_date)
-            if bar is None or bar.low > signal.limit_price:
+            if market_entry:
+                if bar is None:
+                    rejected.append({"signal_id": signal.signal_id, "reason": "NO_BAR"})
+                    continue
+            elif bar is None or bar.low > signal.limit_price:
                 rejected.append({"signal_id": signal.signal_id, "reason": "LIMIT_NOT_FILLED"})
                 continue
             prior = [
@@ -415,11 +551,10 @@ def run_backtest(
             if atr is None or atr <= 0:
                 rejected.append({"signal_id": signal.signal_id, "reason": "ATR_UNAVAILABLE"})
                 continue
-            base_fill = min(bar.open, signal.limit_price)
-            fill_price = min(
-                signal.limit_price,
-                base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000")),
-            )
+            base_fill = bar.open if market_entry else min(bar.open, signal.limit_price)
+            fill_price = base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000"))
+            if not market_entry and not config.entry_slippage_on_clamped_limit:
+                fill_price = min(signal.limit_price, fill_price)
             stop, target = atr_risk_levels(
                 entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
                 target_multiple=config.initial_target_multiple,
@@ -443,12 +578,14 @@ def run_backtest(
                 target_level = signal.target_reference
             else:
                 target_level = target
-            risk_qty = (pre_entry_equity * config.risk_fraction / (fill_price - stop)).to_integral_value(rounding=ROUND_FLOOR)
-            cash_qty = ((cash - config.fee_per_order) / fill_price).to_integral_value(rounding=ROUND_FLOOR)
+            sizing_equity = open_equity if market_entry else pre_entry_equity
+            available_cash = cash - intraday_cash if market_entry else cash
+            risk_qty = (sizing_equity * config.risk_fraction / (fill_price - stop)).to_integral_value(rounding=ROUND_FLOOR)
+            cash_qty = ((available_cash - config.fee_per_order) / fill_price).to_integral_value(rounding=ROUND_FLOOR)
             quantity = min(signal.quantity_hint, risk_qty, cash_qty)
             if config.max_symbol_equity_fraction is not None:
                 notional_qty = (
-                    pre_entry_equity * config.max_symbol_equity_fraction / fill_price
+                    sizing_equity * config.max_symbol_equity_fraction / fill_price
                 ).to_integral_value(rounding=ROUND_FLOOR)
                 quantity = min(quantity, notional_qty)
             if quantity <= 0:
@@ -464,7 +601,7 @@ def run_backtest(
                 fees=config.fee_per_order, slippage=(fill_price - base_fill) * quantity,
                 market_date=current_date, fill_sequence=len(fills) + 1, position_id=fill_id,
             ))
-            positions[signal.symbol] = _Position(
+            position = positions[signal.symbol] = _Position(
                 position_id=fill_id, symbol=signal.symbol, quantity=quantity, original_quantity=quantity,
                 entry_price=fill_price, entry_date=current_date,
                 entry_session_index=session_index[current_date], entry_atr=atr,
@@ -472,9 +609,19 @@ def run_backtest(
                 maximum_holding_sessions=signal.maximum_holding_sessions or config.maximum_holding_market_days,
                 signal_exit=signal.signal_exit,
             )
+            if market_entry:
+                # Bought at the open, the position holds the rest of this bar: its stop can trigger this
+                # session. A stop at or above the open is marketable at once and sells at the open.
+                if bar.low <= position.stop:
+                    reason = "STOP_GAP" if bar.open <= position.stop else "HARD_OR_TRAILING_STOP"
+                    sell_intraday(
+                        position, position.quantity, min(position.stop, bar.open), reason, reason, bar, current_date,
+                    )
+                    continue
+                hold_through_bar(signal.symbol, position, bar, current_date)
             # The entry session's close is the first close the new position is held through.
-            if signal.signal_exit is not None and rule_holds_on(signal.signal_exit, signal.symbol, current_date):
-                positions[signal.symbol].signal_exit_pending = True
+            elif signal.signal_exit is not None and rule_holds_on(signal.signal_exit, signal.symbol, current_date):
+                position.signal_exit_pending = True
 
         equity, unrealized = mark_equity(current_date)
         peak_equity = max(peak_equity, equity)
@@ -507,11 +654,13 @@ def run_backtest(
     })
     if run_context is not None:
         report["run_context"] = run_context
+    if latched_session is not None:
+        report["drawdown_latched_session"] = latched_session.isoformat()
     result = BacktestResult(
         backtest_run_id=run_id, configuration_hash=config_hash,
         daily_states=tuple(daily_states), fills=tuple(fills), rejected_entries=tuple(rejected),
         metrics=report, unresolved_evaluations=tuple(unresolved),
-        drawdown_breach_sessions=tuple(breach_sessions),
+        drawdown_breach_sessions=tuple(breach_sessions), drawdown_latched_session=latched_session,
     )
     if conn is not None:
         _persist_result(

@@ -21,6 +21,11 @@ Acceptance times are read with the same UTC contract and EDGAR filing-hours chec
 builder (`earnings_export._acceptance_local`). The ticker index maps today's tickers, so a recycled
 ticker can carry another company's dates; each raw file records the SEC entity name for audit.
 
+Two volatile-swing v2 options, both off by default: delisted symbols the ticker index does not know can be
+fetched by the CIK an exact entity-name match gives (`sec_cik_lookup`, plan V3; the raw file records
+`cik_source`), and the SIC code each submissions document carries can be written to a CSV
+(`write_sic_csv`, plan V2; SEC publishes only the current code).
+
 No step here touches a broker, a model, or the scheduler.
 """
 from __future__ import annotations
@@ -29,7 +34,7 @@ import csv
 import io
 import os
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -49,6 +54,11 @@ from .earnings_export import (
     normalize_symbols,
 )
 from .errors import ProviderError
+from .sec_cik_lookup import MATCH_EXACT, MATCH_KINDS, map_names
+
+SIC_CSV_HEADER = ("symbol", "cik", "sic", "sic_description", "captured_at")
+SIC_CSV_VERSION_LINE = "# schema: sec-sic/v1"
+CIK_SOURCE_LOOKUP = "cik-lookup-data"
 
 SEC_PAGE_URL = "https://data.sec.gov/submissions/{name}"
 RAW_KIND = "sec-history"
@@ -63,8 +73,18 @@ def _raw_path(raw_dir: Path, symbol: str) -> Path:
     return Path(raw_dir) / RAW_KIND / f"{symbol.upper()}.json"
 
 
-def _is_done(raw_dir: Path, symbol: str, since: date, refresh_before: datetime | None) -> bool:
-    """A saved file counts when it reaches back to `since` and was not fetched before `refresh_before`."""
+def _has_sic(doc: Mapping[str, Any]) -> bool:
+    """True when the raw file records a usable SIC code: a non-empty string of digits."""
+    sic = doc.get("sic")
+    return isinstance(sic, str) and sic.isascii() and sic.isdigit()
+
+
+def _is_done(
+    raw_dir: Path, symbol: str, since: date, refresh_before: datetime | None, require_sic: bool = False,
+) -> bool:
+    """A saved file counts when it reaches back to `since` and was not fetched before `refresh_before`.
+    With `require_sic`, a file with no usable SIC code (missing, empty, or not digits) does not count, so it
+    is fetched again; SEC may still have no code for it, and the run then saves an empty one again."""
     path = _raw_path(raw_dir, symbol)
     if not path.exists():
         return False
@@ -74,7 +94,7 @@ def _is_done(raw_dir: Path, symbol: str, since: date, refresh_before: datetime |
         fetched = datetime.fromisoformat(str(doc["fetched_at"]))
     except (EarningsExportError, KeyError, TypeError, ValueError):
         return False
-    if saved_since > since:
+    if saved_since > since or (require_sic and not _has_sic(doc)):
         return False
     return refresh_before is None or (fetched.tzinfo is not None and fetched >= refresh_before)
 
@@ -105,6 +125,7 @@ class HistoryFetchSummary:
     failed: dict[str, str]
     stopped_reason: str | None
     remaining: int
+    cik_match: dict[str, Any] | None = None  # only with a CIK lookup
 
     @property
     def complete(self) -> bool:
@@ -117,7 +138,29 @@ class HistoryFetchSummary:
             "no_cik_count": len(self.no_cik), "no_cik": list(self.no_cik),
             "failed": dict(sorted(self.failed.items())), "stopped_reason": self.stopped_reason,
             "remaining": self.remaining, "complete": self.complete,
+            **({} if self.cik_match is None else {"cik_match": self.cik_match}),
         }
+
+
+def cik_match_report(listing_kinds: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """Counts of `(listing, kind)` pairs, `listing` being active or delisted. `kind` is a name-match kind for
+    a symbol looked up by name, `ticker_index` for one the ticker index knows, or `not_looked_up` for an
+    active one it does not."""
+    match_kind = {kind: 0 for kind in MATCH_KINDS}
+    listings: dict[str, dict[str, int]] = {
+        "active": {"ticker_index": 0, "not_looked_up": 0},
+        "delisted": {"ticker_index": 0, **{kind: 0 for kind in MATCH_KINDS}},
+    }
+    for listing, kind in listing_kinds:
+        listings[listing][kind] = listings[listing].get(kind, 0) + 1
+        if kind in match_kind:
+            match_kind[kind] += 1
+    return {"by_match_kind": match_kind, "by_listing": listings}
+
+
+def _saved_from_lookup(raw_dir: Path, symbol: str) -> bool:
+    doc = _read_json(_raw_path(raw_dir, symbol))
+    return isinstance(doc, dict) and doc.get("cik_source") == CIK_SOURCE_LOOKUP
 
 
 def _ticker_index(payload: object) -> dict[str, tuple[str, str]]:
@@ -135,16 +178,36 @@ def _ticker_index(payload: object) -> dict[str, tuple[str, str]]:
 
 def fetch_sec_filing_history(
     http: JsonGetter, symbols: Iterable[str], raw_dir: Path, *, since: date, now: datetime,
-    refresh_before: datetime | None = None,
+    refresh_before: datetime | None = None, cik_lookup: Mapping[str, frozenset[str]] | None = None,
+    delisted_names: Mapping[str, str] | None = None, require_sic: bool = False,
 ) -> HistoryFetchSummary:
     """Save each symbol's 8-K and 8-K/A filings back to `since`. A symbol is saved only when every page it
-    needs was read; a failure leaves any previous file in place. Failures carry the error class only."""
+    needs was read; a failure leaves any previous file in place. Failures carry the error class only.
+
+    With `cik_lookup` (a `sec_cik_lookup` name index), a symbol in `delisted_names` (symbol -> asset name)
+    that the ticker index does not know is fetched by its exact, unique name match. With `require_sic`,
+    saved files that carry no SIC code are fetched again."""
     _check_refresh_before(refresh_before)
     wanted = normalize_symbols(symbols)
-    todo = [s for s in wanted if not _is_done(raw_dir, s, since, refresh_before)]
+    delisted = {s.upper(): name for s, name in (delisted_names or {}).items()}
+
+    def done(symbol: str) -> bool:
+        return _is_done(raw_dir, symbol, since, refresh_before, require_sic)
+
+    def listing(symbol: str) -> str:
+        return "delisted" if symbol in delisted else "active"
+
+    def saved_report() -> dict[str, Any] | None:
+        if cik_lookup is None:
+            return None
+        return cik_match_report(
+            (listing(s), MATCH_EXACT if _saved_from_lookup(raw_dir, s) else "ticker_index") for s in wanted
+        )
+
+    todo = [s for s in wanted if not done(s)]
     already = len(wanted) - len(todo)
     if not todo:
-        return HistoryFetchSummary(0, 0, already, (), {}, None, 0)
+        return HistoryFetchSummary(0, 0, already, (), {}, None, 0, saved_report())
     try:
         index_payload, index_meta = http.get_json(SEC_TICKER_INDEX_URL, operation="ticker_index", symbol="__ALL__")
     except ProviderError as exc:
@@ -158,12 +221,35 @@ def fetch_sec_filing_history(
     no_cik: list[str] = []
     failed: dict[str, str] = {}
 
+    def in_index(symbol: str) -> tuple[str, str] | None:
+        return index.get(symbol) or index.get(symbol.replace(".", "-"))
+
+    matches = {} if cik_lookup is None else map_names(
+        {s: delisted[s] for s in todo if s in delisted and in_index(s) is None}, cik_lookup,
+    )
+    report: dict[str, Any] | None = None
+    if cik_lookup is not None:
+        pairs: list[tuple[str, str]] = []
+        for s in wanted:
+            if s in matches:
+                kind = matches[s].match_kind
+            elif s in todo:
+                kind = "ticker_index" if in_index(s) is not None else "not_looked_up"
+            else:
+                kind = MATCH_EXACT if _saved_from_lookup(raw_dir, s) else "ticker_index"
+            pairs.append((listing(s), kind))
+        report = cik_match_report(pairs)
+
     def summary(stopped: str | None) -> HistoryFetchSummary:
-        left = sum(1 for s in todo if s not in no_cik and not _is_done(raw_dir, s, since, refresh_before))
-        return HistoryFetchSummary(requested, saved, already, tuple(no_cik), failed, stopped, left)
+        left = sum(1 for s in todo if s not in no_cik and not done(s))
+        return HistoryFetchSummary(requested, saved, already, tuple(no_cik), failed, stopped, left, report)
 
     for symbol in todo:
-        found = index.get(symbol) or index.get(symbol.replace(".", "-"))
+        found = in_index(symbol)
+        cik_source = None
+        match = matches.get(symbol)
+        if found is None and match is not None and match.cik is not None:
+            found, cik_source = (match.cik, delisted[symbol]), CIK_SOURCE_LOOKUP
         if found is None:
             no_cik.append(symbol)
             continue
@@ -214,11 +300,14 @@ def fetch_sec_filing_history(
                 return summary("rate_limited")
             failed[symbol] = type(exc).__name__
             continue
-        name = payload.get("name") if isinstance(payload, dict) else None
+        document = payload if isinstance(payload, dict) else {}
         _write_json(_raw_path(raw_dir, symbol), {
-            "schema": RAW_SCHEMA, "symbol": symbol, "cik": cik, "entity_name": str(name or title),
+            "schema": RAW_SCHEMA, "symbol": symbol, "cik": cik,
+            "entity_name": str(document.get("name") or title),
+            "sic": str(document.get("sic") or ""), "sic_description": str(document.get("sicDescription") or ""),
             "since": since.isoformat(), "older_pages_read": pages,
             "fetched_at": now.astimezone(timezone.utc).isoformat(), "filings": kept,
+            **({} if cik_source is None else {"cik_source": cik_source}),
         })
         saved += 1
     return summary(None)
@@ -297,13 +386,43 @@ def render_dates_csv(rows: Iterable[ReportDate]) -> str:
 
 def write_dates_csv(rows: Iterable[ReportDate], out: Path, *, validate: Callable[[Path], object]) -> None:
     """Write atomically; `validate` (the strict loader) must accept the file before it replaces `out`."""
+    _replace_text(out, render_dates_csv(rows), validate)
+
+
+def write_sic_csv(
+    raw_dir: Path, symbols: Iterable[str], out: Path, *, validate: Callable[[Path], object] | None = None,
+) -> int:
+    """Write the SIC code of each saved symbol, sorted by symbol, and return the row count. A symbol with no
+    saved file or no SIC code gets no row. Fails closed on a malformed raw file."""
+    buffer = io.StringIO()
+    buffer.write(SIC_CSV_VERSION_LINE + "\n")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(SIC_CSV_HEADER)
+    count = 0
+    for symbol in sorted(normalize_symbols(symbols)):
+        path = _raw_path(raw_dir, symbol)
+        if not path.exists():
+            continue
+        doc = _read_json(path)
+        if not isinstance(doc, dict) or doc.get("schema") != RAW_SCHEMA or doc.get("symbol") != symbol:
+            raise EarningsExportError(f"{path}: not a {RAW_SCHEMA} file for {symbol}")
+        if not doc.get("sic"):
+            continue
+        writer.writerow([symbol, doc.get("cik"), doc["sic"], doc.get("sic_description", ""), doc.get("fetched_at")])
+        count += 1
+    _replace_text(out, buffer.getvalue(), validate)
+    return count
+
+
+def _replace_text(out: Path, text: str, validate: Callable[[Path], object] | None) -> None:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=out.parent, suffix=".csv.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(render_dates_csv(rows))
-        validate(Path(tmp))
+            fh.write(text)
+        if validate is not None:
+            validate(Path(tmp))
         os.replace(tmp, out)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

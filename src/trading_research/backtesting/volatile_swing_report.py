@@ -87,6 +87,12 @@ def price_basis_snapshot_path(snapshot_path: Path | str | None) -> Path | None:
     path = Path(snapshot_path)
     return path.with_name(f"{path.stem}.{PRICE_BASIS_ADJUSTMENT}{path.suffix}")
 
+
+def price_floor_basis(price_adjustment: str) -> str:
+    """Which closes the universe's price floor read, from the adjustment of the snapshot it screened."""
+    return "raw" if price_adjustment == PRICE_BASIS_ADJUSTMENT else "split_adjusted"
+
+
 BASE_CAVEATS = (
     "Research output only; not financial advice.",
     "Sharpe is the annualised (sqrt 252) mean over sample standard deviation of consecutive-session equity "
@@ -127,9 +133,13 @@ def build_report(
     context: Mapping[str, Mapping[str, Any]], survivorship: Mapping[str, Any],
     grid: Mapping[str, Mapping[str, Any]], frozen_config_ids: Sequence[str] = (),
     data: Mapping[str, Any] | None = None, extra_caveats: Sequence[str] = (),
+    diagnostics: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the deterministic report. Each `setups[setup]` holds `summarize_backtest` fields plus
-    `random_entry` (the `random_entry_baseline` dict); `grid` must hold exactly the ten grid ids."""
+    `random_entry` (the `random_entry_baseline` dict); `grid` must hold exactly the ten grid ids.
+
+    `diagnostics`, when given, maps a label to a `research_diagnostics.diagnostics_block` (optionally with
+    `funnel` and `gate`); without it the report has no such section."""
     if set(grid) != set(GRID_IDS):
         missing, extra = sorted(set(GRID_IDS) - set(grid)), sorted(set(grid) - set(GRID_IDS))
         raise BacktestError(f"grid results must cover exactly the ten configurations (missing {missing}, extra {extra})")
@@ -160,7 +170,7 @@ def build_report(
         row["meets_min_trades"] = row.get("trades", 0) >= GATE_MIN_TRADES
         grid_rows.append(row)
     caveats = list(BASE_CAVEATS) + [survivorship["caveat"]] + list(extra_caveats)
-    return {
+    report = {
         "report_version": REPORT_VERSION,
         "strategy_id": STRATEGY_ID,
         "stage": "research",
@@ -186,6 +196,15 @@ def build_report(
         "grid_in_sample": grid_rows,
         "caveats": caveats,
     }
+    if diagnostics:
+        section: dict[str, dict[str, Any]] = {}
+        for label in sorted(diagnostics):
+            block = dict(diagnostics[label])
+            if isinstance(block.get("gate"), GateResult):
+                block["gate"] = _gate_dict(block["gate"])
+            section[label] = block
+        report["diagnostics"] = section
+    return report
 
 
 def render_json(report: Mapping[str, Any]) -> str:
@@ -197,6 +216,96 @@ def _cell(value: Any) -> str:
     return "n/a" if value is None else str(value)
 
 
+def _table(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> list[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return lines + ["| " + " | ".join(_cell(value) for value in row) + " |" for row in rows]
+
+
+def _interval_cell(interval: Mapping[str, Any] | None) -> str:
+    return "n/a" if interval is None else f"{interval['low']} to {interval['high']}"
+
+
+def _diagnostics_markdown(section: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """The optional diagnostics section (already JSON-ready values). Only the parts a block holds are shown."""
+    out = ["", "## Diagnostics", ""]
+    out += _table(
+        ("Variant", "Entry order", "Orders", "Filled", "LIMIT_NOT_FILLED", "LIMIT_NOT_FILLED rate"),
+        [
+            (label, block.get("entry_order"), *(block.get("limit_fill", {}).get(key) for key in (
+                "orders", "filled", "limit_not_filled", "limit_not_filled_rate")))
+            for label, block in sorted(section.items())
+        ],
+    )
+    for label, block in sorted(section.items()):
+        out += ["", f"### {label}"]
+        if "gate" in block:
+            gate = block["gate"]
+            out += ["", f"Development gate: {gate['verdict']} (failed: {', '.join(gate['failures']) or 'none'})"]
+        if "funnel" in block:
+            years = sorted({year for row in block["funnel"] for year in row["by_year"]})
+            out += ["", "#### Funnel", ""] + _table(
+                ("Stage", "Total", "Active", "Delisted", *years),
+                [
+                    (row["stage"], row["total"], row["by_status"].get("active"), row["by_status"].get("delisted"),
+                     *(None if row["total"] is None else row["by_year"].get(year, 0) for year in years))
+                    for row in block["funnel"]
+                ],
+            )
+        if "excursions" in block:
+            summary = block["excursions"]
+            names = ("mae_atr", "mfe_atr", "holding_sessions")
+            keys = sorted(summary["mae_atr"], key=lambda key: int(key[1:]))
+            out += ["", "#### Trade excursions (ATR at entry)", ""] + _table(
+                ("Measure", *keys), [(name, *(summary[name][key] for key in keys)) for name in names],
+            )
+            out += [""] + _table(
+                ("Exit reason", "Trades", "Net P/L", "Median MAE", "Median MFE"),
+                [
+                    (reason, row["trades"], row["net_pnl"], row["median_mae_atr"], row["median_mfe_atr"])
+                    for reason, row in sorted(summary["by_exit_reason"].items())
+                ],
+            )
+        if "exposure" in block:
+            out += ["", "#### Exposure", ""] + [f"- {key}: {_cell(value)}" for key, value in sorted(
+                block["exposure"].items())]
+        if "per_year" in block:
+            out += ["", "#### Per year", ""] + _table(
+                ("Year", "Trades", "Expectancy", "Net P/L", "Sharpe"),
+                [
+                    (year, row["trades"], row["expectancy"], row["net_pnl"], row["sharpe"])
+                    for year, row in sorted(block["per_year"].items())
+                ],
+            )
+        if "concentration" in block:
+            found = block["concentration"]
+            out += ["", "#### Concentration of net profit", "",
+                    f"- Net profit: {_cell(found['net_profit'])}",
+                    f"- Top stock: {_cell(found['top_stock'])}, share {_cell(found['top_stock_share'])}",
+                    f"- Top 5 stocks share: {_cell(found['top_5_share'])}"]
+            for title, key in (("Year", "by_year"), ("Sector", "by_sector")):
+                if found.get(key):
+                    out += [""] + _table(
+                        (title, "Net P/L", "Share"),
+                        [(name, row["net_pnl"], row["share"]) for name, row in sorted(found[key].items())],
+                    )
+        if "bootstrap" in block or "expectancy_bootstrap" in block:
+            returns = block.get("bootstrap", {})
+            trades = block.get("expectancy_bootstrap", {})
+            out += ["", "#### Block bootstrap (90% intervals)", "",
+                    f"- Mean daily return: {_interval_cell(returns.get('mean_daily_return'))}",
+                    f"- Sharpe: {_interval_cell(returns.get('sharpe'))}",
+                    f"- Trade expectancy: {_interval_cell(trades.get('expectancy'))}"]
+        if "drawdown_breaches" in block:
+            breaches = block["drawdown_breaches"]
+            out += ["", "#### Drawdown breach sessions", "", f"- Sessions: {len(breaches)}"]
+            if breaches:
+                out += [""] + _table(
+                    ("Session", "Positions open"),
+                    [(row["session"], ", ".join(row["open_symbols"]) or "none") for row in breaches],
+                )
+    return out
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     r = _jsonable(report)
     out: list[str] = ["# volatile_swing backtest report", "", "Research output only; not financial advice.", ""]
@@ -206,6 +315,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- In-sample: {windows['in_sample'][0]} to {windows['in_sample'][1]}",
         f"- Out-of-sample: {windows['out_of_sample'][0]} to {windows['out_of_sample'][1]}",
         f"- Frozen configurations: {', '.join(r['strategy_config']['frozen_config_ids']) or 'none (base configuration)'}",
+        *([f"- Price floor basis: {r['data']['price_floor_basis']}"] if "price_floor_basis" in r["data"] else []),
         "", "## Acceptance gate (out of sample)", "",
         "| Setup | Verdict | Failed checks |", "|---|---|---|",
     ]
@@ -261,6 +371,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"| {_cell(row['max_drawdown'])} | {_cell(row['total_return'])} | {_cell(row['backtest_run_id'])} "
             f"| {'yes' if row['meets_min_trades'] else 'no'} |"
         )
+    if "diagnostics" in r:
+        out += _diagnostics_markdown(r["diagnostics"])
     out += ["", "## Caveats", ""] + [f"- {text}" for text in r["caveats"]]
     return "\n".join(out) + "\n"
 
@@ -344,14 +456,17 @@ def run_configuration(
     config: VolatileSwingConfig, label: str, start: date, end: date, *, universe: Mapping[date, Any],
     earnings: Mapping[str, tuple[date, ...]], covered: Collection[str], provider, bars: Mapping[str, Any],
     benchmark: str, screening_config, snapshot_hash: str, initial_cash: Decimal, conn=None,
+    on_evaluation=None, engine_overrides: Mapping[str, Any] | None = None,
 ):
     """Replay and backtest one configuration over [start, end]; returns (result, kept signals, engine config).
 
-    Shared by the report runner and the Step 5 in-sample sweep. Only bars the `provider` returns for the
-    window are used, so a provider clamped to the in-sample end keeps out-of-sample bars out entirely."""
+    Shared by the report runner, the Step 5 in-sample sweep and the v2 negative control. Only bars the
+    `provider` returns for the window are used, so a provider clamped to the in-sample end keeps
+    out-of-sample bars out entirely. `engine_overrides` replaces engine configuration fields (the v2
+    control's entry order, clamped-limit slippage and drawdown limit); none keeps v1 behaviour."""
     scan_symbols, replay = replay_universe(
         config, start, end, universe=universe, earnings=earnings, covered=covered, provider=provider,
-        benchmark=benchmark, screening_config=screening_config,
+        benchmark=benchmark, screening_config=screening_config, on_evaluation=on_evaluation,
     )
     signals: tuple[StrategySignal, ...] = ()
     if replay is not None:
@@ -361,6 +476,8 @@ def run_configuration(
         config, start_date=start, end_date=end, symbols=traded, initial_cash=initial_cash,
         benchmark_symbol=benchmark,
     )
+    if engine_overrides:
+        engine_config = replace(engine_config, **engine_overrides)
     result = run_strategy_backtest(
         strategy_id=STRATEGY_ID, signals=signals, configuration=engine_config, data_provider=provider,
         conn=conn, history_start=warmup_start(start),
@@ -379,8 +496,10 @@ def run_volatile_swing_report(
     random_runs: int = DEFAULT_RANDOM_RUNS, random_seed: int = DEFAULT_RANDOM_SEED,
     universe_options: Mapping[str, Any] | None = None, screening_config_path: Path | str | None = None,
     env: Mapping[str, str] | None = None, now: datetime | None = None, conn=None,
+    raw_snapshot_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run every setup out of sample, the ten grid configurations in sample, and the baselines.
+    `raw_snapshot_path` replaces the default `<stem>.raw<suffix>` unadjusted snapshot.
 
     Returns the `build_report` dict. A backtest whatever `strategy_controls.volatile_swing.mode` says: it
     reads only the scanner settings and never reaches a paper book. `frozen_config_ids` (at most one per
@@ -420,7 +539,9 @@ def run_volatile_swing_report(
     )
     snapshot = acquire_snapshot(snapshot_path=snapshot_path, adjustment="split", **snapshot_args)
     price_snapshot = acquire_snapshot(
-        snapshot_path=price_basis_snapshot_path(snapshot_path), adjustment=PRICE_BASIS_ADJUSTMENT, **snapshot_args,
+        snapshot_path=(raw_snapshot_path if raw_snapshot_path is not None
+                       else price_basis_snapshot_path(snapshot_path)),
+        adjustment=PRICE_BASIS_ADJUSTMENT, **snapshot_args,
     )
     provider = AlpacaHistoricalDataProvider(snapshot)
     bars = load_bars(provider, {*names, benchmark}, start=snapshot.fetch_start, end=oos_end)
@@ -487,7 +608,8 @@ def run_volatile_swing_report(
         data={"provider": snapshot.provider, "snapshot_hash": snapshot.content_hash,
               "price_adjustment": snapshot.adjustment, "symbols": len(names),
               "screen_price_snapshot_hash": price_snapshot.content_hash,
-              "screen_price_adjustment": price_snapshot.adjustment},
+              "screen_price_adjustment": price_snapshot.adjustment,
+              "price_floor_basis": price_floor_basis(price_snapshot.adjustment)},
     )
 
 
