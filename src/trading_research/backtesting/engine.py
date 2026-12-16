@@ -447,15 +447,20 @@ def run_backtest(
         # Market-at-open orders execute at the open, before any resting limit can trigger, so they are
         # admitted first: whether a limit fills depends on the session's low, which an opening decision must
         # not see. The slot order still holds: a market-at-open order counts every higher-ranked limit order
-        # for a symbol not held at the open as a taken slot, filled or not, so it never displaces one. The
-        # sort is stable, so a book with one entry order keeps its legacy processing order.
+        # for a symbol not held at the open as a taken slot, filled or not, so it never displaces one. A
+        # higher-ranked limit order for the same symbol claims that symbol the same way, so the lower-ranked
+        # market-at-open order for it is refused as already open. The sort is stable, so a book with one
+        # entry order keeps its legacy processing order.
         ranked_signals = eligible_signals.get(current_date, [])
         held_at_open = positions.keys() | intraday_closed
         limits_ahead: set[str] = set()
-        reserved_ahead: dict[str, int] = {}
+        reserved_ahead: dict[int, int] = {}
+        symbol_claimed_ahead: set[int] = set()
         for signal in ranked_signals:
             if (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN:
-                reserved_ahead[signal.signal_id] = len(limits_ahead - {signal.symbol})
+                reserved_ahead[id(signal)] = len(limits_ahead)
+                if signal.symbol in limits_ahead:
+                    symbol_claimed_ahead.add(id(signal))
             elif signal.symbol not in held_at_open:
                 limits_ahead.add(signal.symbol)
         session_signals = sorted(
@@ -463,11 +468,15 @@ def run_backtest(
         )
         for signal in session_signals:
             market_entry = (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN
-            if signal.symbol in positions or (market_entry and signal.symbol in intraday_closed):
+            if (
+                signal.symbol in positions
+                or (market_entry and signal.symbol in intraday_closed)
+                or id(signal) in symbol_claimed_ahead
+            ):
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})
                 continue
             held = len(positions) + (
-                len(intraday_closed - positions.keys()) + reserved_ahead[signal.signal_id] if market_entry else 0
+                len(intraday_closed - positions.keys()) + reserved_ahead[id(signal)] if market_entry else 0
             )
             if config.max_open_positions is not None and held >= config.max_open_positions:
                 rejected.append({

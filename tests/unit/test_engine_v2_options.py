@@ -322,6 +322,54 @@ def test_next_open_takes_a_slot_left_after_the_reserved_higher_ranked_limits():
     assert _reasons(result) == {"sig-CCC": "MAX_OPEN_POSITIONS"}
 
 
+@pytest.mark.parametrize("aaa_low", ["99", "101"])
+@pytest.mark.parametrize("max_open_positions", [1, None])
+def test_lower_ranked_same_symbol_next_open_does_not_displace_a_higher_ranked_limit(aaa_low, max_open_positions):
+    # PR 49 review: both legs emit AAA, the higher-ranked one as a limit order. The limit claims AAA at the
+    # open whether or not it later fills, so the lower-ranked next_open for AAA is refused as already open
+    # and never buys first; only the limit's own fill depends on the session's low.
+    signals = (
+        replace(_ranked_limit_signal("AAA", 0), signal_id="sig-AAA-limit"),
+        replace(_next_open_signal("AAA", priority=1), signal_id="sig-AAA-open"),
+    )
+    rows = {"AAA": [*WARMUP, (103, 104, aaa_low, 103), FLAT]}
+    result = _run_many(rows, signals, max_open_positions=max_open_positions, use_target=False)
+    if aaa_low == "99":
+        [buy] = _buys(result)
+        assert buy.fill_price == D("100")  # the limit price, not the 103 open
+        assert _reasons(result) == {"sig-AAA-open": "POSITION_ALREADY_OPEN"}
+    else:
+        assert not _buys(result)
+        assert _reasons(result) == {
+            "sig-AAA-limit": "LIMIT_NOT_FILLED", "sig-AAA-open": "POSITION_ALREADY_OPEN",
+        }
+
+
+def test_higher_ranked_same_symbol_next_open_keeps_its_precedence_over_a_limit():
+    signals = (
+        replace(_next_open_signal("AAA", priority=0), signal_id="sig-AAA-open"),
+        replace(_ranked_limit_signal("AAA", 1), signal_id="sig-AAA-limit"),
+    )
+    rows = {"AAA": [*WARMUP, (103, 104, 99, 103), FLAT]}
+    result = _run_many(rows, signals, max_open_positions=1, use_target=False)
+    [buy] = _buys(result)
+    assert buy.fill_price == D("103")  # bought at the open
+    assert _reasons(result) == {"sig-AAA-limit": "POSITION_ALREADY_OPEN"}
+
+
+def test_same_symbol_limit_claim_does_not_also_reserve_a_second_slot():
+    # The rank-0 limit for AAA reserves one slot; the refused rank-1 AAA next_open must not reserve another,
+    # so the rank-2 BBB next_open still takes the second free slot.
+    signals = (
+        replace(_ranked_limit_signal("AAA", 0), signal_id="sig-AAA-limit"),
+        replace(_next_open_signal("AAA", priority=1), signal_id="sig-AAA-open"),
+        _next_open_signal("BBB", priority=2),
+    )
+    result = _run_many(_MIXED_ROWS, signals, max_open_positions=2, use_target=False)
+    assert sorted(fill.symbol for fill in _buys(result)) == ["AAA", "BBB"]
+    assert _reasons(result) == {"sig-AAA-open": "POSITION_ALREADY_OPEN"}
+
+
 # -- slippage on a clamped limit --------------------------------------------------------------------
 
 
