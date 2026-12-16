@@ -4,45 +4,49 @@
 
 - Repository: `/Users/jijopaul/workspace/ai_stock_trading_v2`
 - Branch: `volatile-swing-v2`
-- Reviewed HEAD: `74ff907400cdf2402c7c3b85474691c10371432a`
-- Subject: Record the clean automated review of the next_open fix
-- Claude commits reviewed: 811fc79ee12f72808033423160f8f0707073d2cb,74ff907400cdf2402c7c3b85474691c10371432a
+- Reviewed HEAD: `88bb68c12b4f6f5bd97e39706267c1ad0048da57`
+- Subject: Record the fix of the combined-book slot-order review finding
+- Claude commits reviewed: 811fc79ee12f72808033423160f8f0707073d2cb,74ff907400cdf2402c7c3b85474691c10371432a,d01921122e81cde3d8196fd830a1eae5053f75c1,88bb68c12b4f6f5bd97e39706267c1ad0048da57
 - Review scope: INCREMENTAL
-- Fix round: 0
+- Fix round: 1
 - Trigger: local Git `post-commit`
 - Review status: FIXES_APPLIED_PENDING_REVIEW
 - Highest priority: P1
 - Finding count: 0
-- Fix commit: d01921122e81cde3d8196fd830a1eae5053f75c1
+- Fix commit: a7292f9543edb213648ad0683caa90a9220191e1
 
 ## Findings
 
-### [P1] Investigate: Mixed entry-order sorting may violate the frozen combined-book slot priority
+### [P1] Investigate: Same-symbol `next_open` can displace a higher-ranked limit signal
 
-Commit: 811fc79ee12f72808033423160f8f0707073d2cb
+Commit: `d01921122e81cde3d8196fd830a1eae5053f75c1`
 
-Location: `src/trading_research/backtesting/engine.py:449-452`; `src/trading_research/backtesting/volatile_swing_v2.py:1118-1135`
+Location: `src/trading_research/backtesting/engine.py:456-470`
 
-Concern: Verify whether sorting every `next_open` signal ahead of every limit signal overrides the required combined-book ranking.
+Concern: Verify whether a lower-ranked `next_open` signal for the same symbol can bypass a higher-ranked limit signal.
 
-Evidence: `_book_signals()` assigns `entry_priority` according to leg/rank order, while the current runbook requires all `trend_pullback` signals to receive slots before `sector_reversal` signals. The new engine sort ignores that priority across entry-order types and globally promotes `next_open` signals.
+Evidence: `reserved_ahead` computes `len(limits_ahead - {signal.symbol})`, explicitly removing the current symbol. With a higher-ranked limit and lower-ranked `next_open` for the same symbol, the opening order receives no reservation, fills first, and the later limit is rejected as `POSITION_ALREADY_OPEN`. This conflicts with the stated contract that a higher-ranked limit “is never displaced.” `_book_signals()` permits same-symbol signals across candidate legs.
 
-Potential impact if confirmed: A lower-priority `next_open` candidate could displace a higher-priority limit candidate in the shared six-position book, changing allocation, backtest results, and frozen holdout comparability.
+Potential impact if confirmed: Combined-book allocation can violate `SLOT_ORDER_RULE`, changing selected positions and backtest results when both strategies emit the same symbol.
 
-Investigation and conditional remediation: Verify this behavior against the current combined-book contract and intended execution model first. If confirmed, fix the ordering semantics and add regression coverage for mixed ranked signals; if disproved or already resolved elsewhere, document the evidence and leave the code unchanged.
+Investigation and conditional remediation: Verify this scenario against the current combined-book contract and intended same-symbol resolution first. If confirmed, fix admission so the higher-ranked signal retains precedence across entry-order types and add regression coverage for same-symbol mixed-order signals. If disproved or already resolved elsewhere, document the evidence and leave the code unchanged.
 
-Validation: Source inspection and AST parsing completed. `nox -s tests -- tests/unit/test_engine_v2_options.py` and direct pytest could not start because no usable temporary directory was available. No credentialed tests, broker operations, model calls, scheduler activation, or external orders were run.
+Validation: The existing tests cover mixed symbols only (`tests/unit/test_engine_v2_options.py:298-322`) and do not cover same-symbol candidates.
 
 Tests or diagnostics run:
 
-- `git diff --check` — only reported an existing blank line at EOF in `REVIEW_FINDINGS.md`.
-- AST parsing of changed Python files.
-- Targeted Nox and pytest attempts — blocked before test execution by the environment’s missing temporary directory.
+- `nox -s tests -- tests/unit/test_engine_v2_options.py` — blocked before test execution because no usable temporary directory was available.
+- Python AST parsing of changed Python files — passed.
+- `git diff --check` — passed.
+- No credentialed tests, broker operations, model calls, scheduler activation, or external orders were run.
 
-Resolution (fix commit `d01921122e81cde3d8196fd830a1eae5053f75c1`): confirmed. Each candidate registers both a
-`limit` and a `next_open` variant and winners are chosen independently, so the combined book can pair a
-`trend_pullback` limit leg with a `sector_reversal` next_open leg; the global next_open-first sort then let the
-lower-ranked next_open take the slot `SLOT_ORDER_RULE` gives the higher-ranked limit. A next_open entry is still
-admitted at the open (no dependence on the session's low), but it now counts every higher-ranked same-session
-limit entry for a symbol not held at the open as a taken slot, filled or not. Regression tests in
-`tests/unit/test_engine_v2_options.py`. `nox -s ci`: success.
+Resolution (fix commit `a7292f9543edb213648ad0683caa90a9220191e1`): confirmed. With a rank-0 limit and a
+rank-1 next_open for the same symbol, `reserved_ahead` dropped that symbol, so the next_open bought at the
+open and the limit was then rejected as `POSITION_ALREADY_OPEN`, contrary to `SLOT_ORDER_RULE`. A
+higher-ranked limit now claims its symbol at the open, filled or not, and the lower-ranked next_open for
+that symbol is refused as `POSITION_ALREADY_OPEN` without looking at the session's low. A higher-ranked
+next_open still takes precedence over a same-symbol limit. The reservation maps are now keyed by signal
+identity instead of `signal_id`. Regression tests in `tests/unit/test_engine_v2_options.py` (same-symbol
+limit fills or not, with one slot or no limit; same-symbol next_open first; the refused same-symbol
+next_open reserves no extra slot) fail without the fix. `nox -s tests -- tests/unit/test_engine_v2_options.py`:
+40 passed. `nox -s ci` (tests, paper_tests, safety_typecheck, migration_smoke): success.
