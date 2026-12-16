@@ -167,7 +167,10 @@ results stay byte-identical (`tests/unit/test_backtest_engine_golden.py`).
   and target can trigger that session (PR 49 review). It is admitted before
   that session's limit entries, but every higher-ranked limit entry for a
   symbol not held at the open counts as a taken slot, filled or not, so the
-  combined book's slot order holds across entry orders.
+  combined book's slot order holds across entry orders. In a run with
+  `next_open` entries, a scheduled exit (a pending signal exit or the time
+  exit) sells at the open before an intraday stop is considered, and the
+  `drawdown_latch` also trips on a breach at the open.
   The default stays the limit.
 - Fix entry slippage on clamped limit fills so every entry pays the configured
   slippage. This changes v1 results, so it is opt-in under a new flag and the

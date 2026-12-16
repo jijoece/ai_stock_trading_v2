@@ -10,7 +10,9 @@ and it is admitted before any same-session limit entry, whose fill depends on th
 session's low. It still keeps the slot order: every higher-ranked limit entry for a
 symbol not held at the open counts as a taken slot, whether or not it later fills.
 Bought at the open, it then holds the rest of its entry bar, so its stop, partial
-profit and target can trigger that same session.
+profit and target can trigger that same session. In a run that uses `next_open`, a
+scheduled exit (a pending signal exit or the time exit) sells at the open before an
+intraday stop is considered, so the slot it frees is known at the open.
 """
 from __future__ import annotations
 
@@ -237,10 +239,13 @@ def run_backtest(
         identity["signal_exit_flags"] = digest.hexdigest()
     elif any(s.signal_exit is not None and s.signal_exit.kind == SIGNAL_EXIT_FLAGGED_SESSION for s in signals):
         raise BacktestError("signals carry a flagged_session exit but no signal_exit_flags were given")
-    # Market-at-open entries changed semantics (open-time admission, entry-day stops). Only runs that use
-    # them gain this key, so limit-only run IDs are unchanged.
-    if config.entry_order == ENTRY_ORDER_NEXT_OPEN or any(s.entry_order == ENTRY_ORDER_NEXT_OPEN for s in signals):
-        identity["next_open_semantics"] = "open-snapshot-entry-day-stop"
+    # Market-at-open entries changed semantics (open-time admission, entry-day stops, scheduled exits sold at
+    # the open before the stop). Only runs that use them gain this key, so limit-only run IDs are unchanged.
+    uses_next_open = config.entry_order == ENTRY_ORDER_NEXT_OPEN or any(
+        s.entry_order == ENTRY_ORDER_NEXT_OPEN for s in signals
+    )
+    if uses_next_open:
+        identity["next_open_semantics"] = "open-snapshot-entry-day-stop-scheduled-open-exits"
     input_hash = hash_config(identity)
     run_id = "backtest-" + hashlib.sha256(input_hash.encode()).hexdigest()[:32]
     final_as_of = datetime.combine(config.end_date, time(23, 59, 59), tzinfo=timezone.utc)
@@ -407,6 +412,12 @@ def run_backtest(
             exit_price = None
             if bar.open <= position.stop:
                 reason, exit_price = "STOP_GAP", bar.open
+            elif uses_next_open and position.signal_exit_pending:
+                # A run with market-at-open entries sells a scheduled exit at the open, before the session
+                # low exists, so its freed slot and proceeds never depend on a later price.
+                reason, exit_price = "SIGNAL_EXIT", bar.open
+            elif uses_next_open and held_sessions >= position.maximum_holding_sessions:
+                reason, exit_price = "MAXIMUM_HOLDING_PERIOD", bar.open
             elif bar.low <= position.stop:
                 reason, exit_price = "HARD_OR_TRAILING_STOP", position.stop
             elif position.signal_exit_pending:
@@ -434,15 +445,18 @@ def run_backtest(
         pre_entry_equity, _ = mark_equity(current_date, "open")
         daily_fraction = (pre_entry_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
         current_drawdown = (pre_entry_equity - peak_equity) / peak_equity
-        if current_drawdown <= -config.max_drawdown_fraction:
-            breach_sessions.append(current_date)
-            if config.drawdown_latch and latched_session is None:
-                latched_session = current_date
         # The book as it stood at the open, before this session's intraday exits: market-at-open entries
         # are sized and admitted on it.
         open_equity = pre_entry_equity - intraday_cash + intraday_open_value
         open_daily_fraction = (open_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
         open_drawdown = (open_equity - peak_equity) / peak_equity
+        if current_drawdown <= -config.max_drawdown_fraction:
+            breach_sessions.append(current_date)
+        # The latch also trips on a breach at the open that a later intraday exit (a target) repaired.
+        if config.drawdown_latch and latched_session is None and min(current_drawdown, open_drawdown) <= (
+            -config.max_drawdown_fraction
+        ):
+            latched_session = current_date
 
         # Market-at-open orders execute at the open, before any resting limit can trigger, so they are
         # admitted first: whether a limit fills depends on the session's low, which an opening decision must
@@ -454,11 +468,11 @@ def run_backtest(
         ranked_signals = eligible_signals.get(current_date, [])
         held_at_open = positions.keys() | intraday_closed
         limits_ahead: set[str] = set()
-        reserved_ahead: dict[int, int] = {}
+        reserved_ahead: dict[int, frozenset[str]] = {}
         symbol_claimed_ahead: set[int] = set()
         for signal in ranked_signals:
             if (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN:
-                reserved_ahead[id(signal)] = len(limits_ahead)
+                reserved_ahead[id(signal)] = frozenset(limits_ahead)
                 if signal.symbol in limits_ahead:
                     symbol_claimed_ahead.add(id(signal))
             elif signal.symbol not in held_at_open:
@@ -475,8 +489,9 @@ def run_backtest(
             ):
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})
                 continue
+            # A reserved symbol already bought this session (by a market-at-open order) is counted once, as held.
             held = len(positions) + (
-                len(intraday_closed - positions.keys()) + reserved_ahead[id(signal)] if market_entry else 0
+                len((intraday_closed | reserved_ahead[id(signal)]) - positions.keys()) if market_entry else 0
             )
             if config.max_open_positions is not None and held >= config.max_open_positions:
                 rejected.append({

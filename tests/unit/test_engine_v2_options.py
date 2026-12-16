@@ -370,6 +370,77 @@ def test_same_symbol_limit_claim_does_not_also_reserve_a_second_slot():
     assert _reasons(result) == {"sig-AAA-open": "POSITION_ALREADY_OPEN"}
 
 
+def test_symbol_bought_at_the_open_is_not_also_counted_as_a_reserved_limit_slot():
+    # PR 49 review: AAA's rank-0 next_open buys at the open; its rank-1 limit is then already open. The rank-2
+    # BBB next_open must see one slot taken (AAA, held), not two (held plus a reservation for AAA's limit).
+    signals = (
+        replace(_next_open_signal("AAA", priority=0), signal_id="sig-AAA-open"),
+        replace(_ranked_limit_signal("AAA", 1), signal_id="sig-AAA-limit"),
+        _next_open_signal("BBB", priority=2),
+    )
+    result = _run_many(_MIXED_ROWS, signals, max_open_positions=2, use_target=False)
+    assert sorted(fill.symbol for fill in _buys(result)) == ["AAA", "BBB"]
+    assert _reasons(result) == {"sig-AAA-limit": "POSITION_ALREADY_OPEN"}
+
+
+def _time_exit_then_bbb(aaa_low):
+    # AAA is bought on session 4 with a one-session time exit, due at session 5's open; BBB signals for that
+    # open. Only AAA's session-5 low varies; its 94 stop is touched only at a low of 93.
+    aaa = EntrySignal(
+        signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+        limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"), maximum_holding_sessions=1,
+    )
+    bbb = _next_open_signal("BBB")
+    rows = {
+        "AAA": [*WARMUP, (100, 101, aaa_low, 100), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    return _run_many(rows, (aaa, bbb), max_open_positions=1, use_target=False)
+
+
+@pytest.mark.parametrize("aaa_low", ["99", "93"])
+def test_scheduled_exit_at_the_open_frees_its_slot_whatever_the_later_low(aaa_low):
+    # PR 49 review: in a run with next_open entries, AAA's due time exit sells at the open before the stop is
+    # considered, so BBB's market-at-open order finds the slot free whether or not AAA's low later hits 94.
+    result = _time_exit_then_bbb(aaa_low)
+    [aaa_exit] = _sells(result)
+    assert (aaa_exit.exit_reason, aaa_exit.fill_price) == ("MAXIMUM_HOLDING_PERIOD", D("100"))
+    assert [fill.symbol for fill in _buys(result)] == ["AAA", "BBB"]
+    assert not result.rejected_entries
+
+
+def test_limit_only_run_keeps_the_stop_ahead_of_a_due_time_exit():
+    # Legacy precedence (plan 4.7) is unchanged when no next_open entry is in the run.
+    signals = (EntrySignal(
+        signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+        limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"), maximum_holding_sessions=1,
+    ),)
+    result = _run_many({"AAA": [*WARMUP, (100, 101, 93, 100), FLAT]}, signals, use_target=False)
+    [aaa_exit] = _sells(result)
+    assert (aaa_exit.exit_reason, aaa_exit.fill_price) == ("HARD_OR_TRAILING_STOP", D("94"))
+
+
+def test_the_latch_trips_on_an_opening_breach_that_an_intraday_target_repairs():
+    # PR 49 review: AAA (166 at 100, stop 94, target 106) opens at 99, a 0.166% drawdown at the open against a
+    # 0.1% limit; its 106 target fills intraday and restores equity. BBB's open order is refused, and the
+    # latch must record that session so the breaker stays tripped.
+    aaa = EntrySignal(
+        signal_id="sig-AAA", symbol="AAA", generated_after_session=_session(ENTRY_INDEX - 2),
+        limit_price=D("100"), quantity_hint=D("166"), initial_stop_reference=D("94"), target_reference=D("106"),
+    )
+    later_bbb = replace(_next_open_signal("BBB"), signal_id="sig-BBB-later", generated_after_session=_session(ENTRY_INDEX))
+    rows = {
+        "AAA": [*WARMUP, (99, 107, 98, 100), FLAT, FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), (103, 104, 102, 103), FLAT],
+    }
+    result = _run_many(
+        rows, (aaa, _next_open_signal("BBB"), later_bbb),
+        drawdown_latch=True, max_drawdown_fraction=D("0.001"),
+    )
+    assert result.drawdown_latched_session == _session(ENTRY_INDEX)
+    assert _reasons(result) == {"sig-BBB": "DRAWDOWN_LIMIT", "sig-BBB-later": "DRAWDOWN_LIMIT"}
+
+
 # -- slippage on a clamped limit --------------------------------------------------------------------
 
 
