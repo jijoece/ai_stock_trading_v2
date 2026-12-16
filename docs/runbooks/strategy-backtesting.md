@@ -433,7 +433,9 @@ by SHA-256, is not rebuilt.
   matches by kind and by active/delisted; unmatched symbols stay uncovered. The flag needs `--assets-csv`.
 - **SIC codes (V2).** `--sic-out` writes `symbol,cik,sic,sic_description,captured_at` under a
   version line. Sectors are the first two digits: a current classification applied historically.
-  Saved files without a SIC code are fetched again.
+  Saved files without a SIC code are fetched again, except files whose fetch found that SEC itself
+  has no code for the filer (many funds and business development companies). Those count as done,
+  are listed under `no_sic` in the fetch summary, get no SIC row, and are left out of `sector_reversal`.
 - **Raw price floor (V7).** `volatile_swing_step7.py fetch`, `sweep` and `oos` accept `--raw-snapshot`
   to name the unadjusted snapshot (default `<name>.raw.json`). Reports state `price_floor_basis`.
   The v2 sweep and holdout screen the `$10` floor and the 20-session dollar volume on those

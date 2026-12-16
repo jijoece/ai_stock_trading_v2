@@ -179,6 +179,29 @@ def test_sic_out_refetches_files_saved_with_an_empty_or_invalid_sic(tmp_path, st
     assert third.saved == 0 and third.already_saved == 1
 
 
+def test_sic_out_takes_secs_own_missing_sic_as_final_and_reports_it(tmp_path):
+    http = FakeSec()
+    http.responses["https://data.sec.gov/submissions/CIK0000320193.json"] = _submissions("Apple Inc.")
+    first = sec.fetch_sec_filing_history(http, ["AAPL"], tmp_path, since=SINCE, now=NOW, require_sic=True)
+    doc = json.loads((tmp_path / "sec-history" / "AAPL.json").read_text())
+    assert first.saved == 1 and doc["sic"] == "" and doc[sec.SIC_ABSENT_AT_SEC] is True
+    assert first.complete and first.no_sic == ("AAPL",)
+    assert first.as_dict()["no_sic"] == ["AAPL"] and first.as_dict()["no_sic_count"] == 1
+    # Fetching again cannot add a code SEC does not have: the file stays done and the run is complete.
+    calls = len(http.calls)
+    again = sec.fetch_sec_filing_history(http, ["AAPL"], tmp_path, since=SINCE, now=NOW, require_sic=True)
+    assert again.saved == 0 and again.already_saved == 1 and again.complete and again.no_sic == ("AAPL",)
+    assert len(http.calls) == calls
+
+
+def test_a_file_saved_with_a_sic_carries_no_absent_flag_and_no_sic_is_only_reported_under_require_sic(tmp_path):
+    plain = sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW)
+    assert sec.SIC_ABSENT_AT_SEC not in json.loads((tmp_path / "sec-history" / "AAPL.json").read_text())
+    assert plain.no_sic is None and "no_sic" not in plain.as_dict()
+    sic = sec.fetch_sec_filing_history(FakeSec(), ["AAPL"], tmp_path, since=SINCE, now=NOW, require_sic=True)
+    assert sic.no_sic == () and sic.as_dict()["no_sic_count"] == 0
+
+
 def test_cik_lookup_flag_needs_the_asset_csv(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "snapshot_symbols", lambda path: ["AAPL"])
     argv = ["fetch", "--snapshot", "s.json", "--delisted-cik-lookup", str(tmp_path / "cik.txt")]
