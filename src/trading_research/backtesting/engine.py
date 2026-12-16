@@ -5,7 +5,9 @@ session. Positions that existed at a bar's open are checked against that
 bar's range. If stop and favorable exits are both touched, the stop wins.
 
 A `next_open` (market-at-open) entry is decided on the book as it stood at the open:
-it cannot use a slot, cash or equity that an exit later in that session released.
+it cannot use a slot, cash or equity that an exit later in that session released,
+and it is admitted before any same-session limit entry, whose fill depends on the
+session's low.
 Bought at the open, it then holds the rest of its entry bar, so its stop, partial
 profit and target can trigger that same session.
 """
@@ -441,7 +443,14 @@ def run_backtest(
         open_daily_fraction = (open_equity - start_equity) / start_equity if start_equity > 0 else Decimal("0")
         open_drawdown = (open_equity - peak_equity) / peak_equity
 
-        for signal in eligible_signals.get(current_date, []):
+        # Market-at-open orders execute at the open, before any resting limit can trigger, so they are
+        # admitted first: whether a limit fills depends on the session's low, which an opening decision must
+        # not see. The sort is stable, so a book with one entry order keeps its legacy processing order.
+        session_signals = sorted(
+            eligible_signals.get(current_date, []),
+            key=lambda item: (item.entry_order or config.entry_order) != ENTRY_ORDER_NEXT_OPEN,
+        )
+        for signal in session_signals:
             market_entry = (signal.entry_order or config.entry_order) == ENTRY_ORDER_NEXT_OPEN
             if signal.symbol in positions or (market_entry and signal.symbol in intraday_closed):
                 rejected.append({"signal_id": signal.signal_id, "reason": "POSITION_ALREADY_OPEN"})

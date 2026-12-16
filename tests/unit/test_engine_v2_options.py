@@ -254,6 +254,27 @@ def test_next_open_cannot_spend_cash_released_by_a_later_intraday_stop():
     assert _reasons(result) == {"sig-BBB": "ZERO_SHARES_AT_RISK_CAP"}
 
 
+@pytest.mark.parametrize("aaa_low", ["99", "101"])
+def test_next_open_admission_does_not_depend_on_a_same_session_limit_fill(aaa_low):
+    # PR 49 review: one free slot; AAA is a limit order (100) that sorts first, BBB a next_open order. AAA's
+    # session low decides whether its limit fills, so it must not decide whether BBB buys at the open.
+    signals = (
+        _signal("AAA"),
+        EntrySignal(
+            signal_id="sig-BBB", symbol="BBB", generated_after_session=_session(ENTRY_INDEX - 1),
+            limit_price=D("100"), quantity_hint=D("10"), initial_stop_reference=D("94"), entry_order="next_open",
+        ),
+    )
+    rows = {
+        "AAA": [*WARMUP, (103, 104, aaa_low, 103), FLAT],
+        "BBB": [*WARMUP, (103, 104, 102, 103), FLAT],
+    }
+    result = _run_many(rows, signals, max_open_positions=1, use_target=False)
+    assert [(fill.symbol, fill.market_date) for fill in _buys(result)] == [("BBB", _session(ENTRY_INDEX))]
+    # BBB took the slot at the open, so AAA is refused on capacity before its limit is ever checked.
+    assert _reasons(result) == {"sig-AAA": "MAX_OPEN_POSITIONS"}
+
+
 # -- slippage on a clamped limit --------------------------------------------------------------------
 
 
