@@ -58,6 +58,9 @@ class BacktestConfiguration:
             raise BacktestError("backtest date range and symbols are required")
         if self.initial_cash <= 0 or self.atr_period <= 0:
             raise BacktestError("initial_cash and atr_period must be positive")
+        for multiple in (self.initial_stop_multiple, self.initial_target_multiple):
+            if not multiple.is_finite() or multiple <= 0:
+                raise BacktestError("initial_stop_multiple and initial_target_multiple must be positive")
         for value in (self.risk_fraction, self.max_daily_loss_fraction, self.max_drawdown_fraction):
             if not (Decimal("0") < value < Decimal("1")):
                 raise BacktestError("risk fractions must be in (0,1)")

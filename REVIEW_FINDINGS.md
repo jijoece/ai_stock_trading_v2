@@ -3,40 +3,32 @@
 ## Review Metadata
 
 - Repository: `/Users/jijopaul/workspace/ai_stock_trading_v2`
-- Branch: `volatile-swing-v2`
-- Reviewed HEAD: `35c24dd4ec7a0f792c496b5c94d6b9ec853c6a45`
-- Subject: Record the clean automated review of 7f236c0
-- Claude commits reviewed: ae2ad4ed2709060601e881d833ffb93da29d0368,35c24dd4ec7a0f792c496b5c94d6b9ec853c6a45
+- Branch: `fix-next-open-gap-stop`
+- Reviewed HEAD: `26bc91e35b8aa1aca7c77e366316f9f05a8f2ad2`
+- Subject: Record the fix of the broad ATR exception review finding
+- Claude commits reviewed: 9c916406ecf5e1f51188121e1184c87f91bdbebc,40e56870626e3a7380b755310a5ff206516eb739,26bc91e35b8aa1aca7c77e366316f9f05a8f2ad2
 - Review scope: INCREMENTAL
-- Fix round: 0
+- Fix round: 1
 - Trigger: local Git `post-commit`
 - Review status: FIXES_APPLIED_PENDING_REVIEW
 - Highest priority: P2
 - Finding count: 0
-- Fix commit: 755b493d9a3760a7d158a776ea9767589df573b8
+- Fix commit: 2ac5d99f843d68ea75eb293af24ec7127a7a04cc
 
 ## Findings
 
-### [P2] Investigate: opening drawdown breaches repaired intraday are omitted from the breach ledger
+### [P2] Investigate: ATR fallback admits invalid ordinary limit entries
 
-Commit: `ae2ad4ed2709060601e881d833ffb93da29d0368`
+Commit: `9c916406ecf5e1f51188121e1184c87f91bdbebc`
 
-Location: `src/trading_research/backtesting/engine.py:453-459`
+Location: `src/trading_research/backtesting/engine.py:560-575`
 
-Concern: Verify whether `drawdown_breach_sessions` must include opening breaches detected by the new latch logic, even when an intraday target later repairs equity.
+Concern: Verify whether the fallback is intended to apply only to `next_open` market entries. The branch is selected solely when `fill_price - ATR × stop_multiple <= 0`; it does not check `market_entry`.
 
-Evidence: The latch checks both `current_drawdown` and `open_drawdown`, but `breach_sessions` records only `current_drawdown`. Since existing positions are processed before these lines, an intraday target can repair `current_drawdown` while `open_drawdown` remains beyond the limit. Downstream diagnostics consume only `drawdown_breach_sessions`.
+Evidence: A limit signal with `limit_price=3`, an entry-bar low of `2.5`, ATR `2`, stop multiple `2`, and strategy stop `1` reaches this branch. The code then admits the limit trade using the strategy stop, although the prior behavior rejected it via `IndicatorError`. The comment and research plan state that this case is specific to a market-at-open gap.
 
-Potential impact if confirmed: Risk reports may omit genuine opening breaches, understate positions exposed during those breaches, and incorrectly calculate recovery timing.
+Potential impact if confirmed: Default limit-based backtests can silently admit trades with invalid generic ATR levels, changing historical fills, position sizing, and strategy results outside the intended `next_open` fix.
 
-Investigation and conditional remediation: Verify this scenario against the current reporting contract first. If confirmed, record opening breaches in the ledger and add regression coverage for an opening breach repaired by an intraday exit. If disproved or already fixed elsewhere, document the evidence and leave the code unchanged.
+Investigation and conditional remediation: Verify this concern against the current code first with an ordinary `limit_at_signal_close` fixture whose fill makes the ATR stop non-positive. Only if confirmed, restrict the fallback to `market_entry`/`next_open` or otherwise preserve the intended limit-entry behavior, and add regression coverage. If disproved or already fixed, document the evidence and leave the code unchanged.
 
-Validation: Add a focused test asserting both the latch session and `drawdown_breach_sessions` for the repaired-opening scenario.
-
-Tests or diagnostics run:
-
-- Reviewed both commits chronologically and inspected relevant engine, tests, configuration, research-plan, and runbook code.
-- `git diff --check` — passed.
-- AST parsing of changed Python files — passed.
-- Targeted Nox tests were not run because the workspace is read-only and the test runner requires temporary/artifact writes.
-- No files modified; no broker, credentialed, scheduler, model, GitHub, or order operations performed.
+Validation: Reviewed all three commits chronologically, current engine/configuration/contracts, research plan, runbook, and relevant tests. `git diff --check` passed. AST parsing of changed Python files passed. Nox/pytest were not run because the workspace is read-only and test execution requires temporary/artifact writes. No files were modified; no broker, credentialed, scheduler, model, GitHub, or order operations were performed.
