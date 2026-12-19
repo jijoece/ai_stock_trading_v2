@@ -172,6 +172,10 @@ results stay byte-identical (`tests/unit/test_backtest_engine_golden.py`).
   exit) sells at the open before an intraday stop is considered, and the
   `drawdown_latch` also trips on a breach at the open. Such a breach is also
   recorded in `drawdown_breach_sessions` when a later intraday exit repaired it.
+  An open that gaps down far enough for the engine's ATR stop to reach zero
+  keeps the strategy's stop when it is below the fill, and is otherwise rejected
+  as `INVALID_ATR_RISK_LEVELS` instead of stopping the run (the 2026-12-16 sweep
+  failed on this).
   The default stays the limit.
 - Fix entry slippage on clamped limit fills so every entry pays the configured
   slippage. This changes v1 results, so it is opt-in under a new flag and the

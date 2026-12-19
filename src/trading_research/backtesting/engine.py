@@ -12,7 +12,9 @@ symbol not held at the open counts as a taken slot, whether or not it later fill
 Bought at the open, it then holds the rest of its entry bar, so its stop, partial
 profit and target can trigger that same session. In a run that uses `next_open`, a
 scheduled exit (a pending signal exit or the time exit) sells at the open before an
-intraday stop is considered, so the slot it frees is known at the open.
+intraday stop is considered, so the slot it frees is known at the open. An open that
+gaps down far enough for the engine's ATR stop to reach zero keeps a strategy stop
+below the fill; without one the entry is rejected as `INVALID_ATR_RISK_LEVELS`.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_FLOOR, Decimal
 
-from ..analysis.indicators import OHLCBar, average_true_range, atr_risk_levels
+from ..analysis.indicators import IndicatorError, OHLCBar, average_true_range, atr_risk_levels
 from ..evidence_providers.economic_calendar import evaluate_economic_event_blackout
 from ..hashing import ConfigHashError, hash_config
 from ..paper_books.lifecycle_state import calculate_partial_close_quantity
@@ -555,10 +557,20 @@ def run_backtest(
             fill_price = base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000"))
             if not market_entry and not config.entry_slippage_on_clamped_limit:
                 fill_price = min(signal.limit_price, fill_price)
-            stop, target = atr_risk_levels(
-                entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
-                target_multiple=config.initial_target_multiple,
-            )
+            try:
+                stop, target = atr_risk_levels(
+                    entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
+                    target_multiple=config.initial_target_multiple,
+                )
+            except IndicatorError:
+                # Only a market entry can fill far enough below the signal close (a gap down) for the
+                # ATR stop to reach zero. A strategy stop replaces that stop below, so the entry stands
+                # with one; without one it is rejected rather than ending the whole run.
+                if signal.initial_stop_reference is None:
+                    rejected.append({"signal_id": signal.signal_id, "reason": "INVALID_ATR_RISK_LEVELS"})
+                    continue
+                stop = signal.initial_stop_reference
+                target = fill_price + atr * config.initial_target_multiple
             # Milestone 24 Part C3: a strategy-specific exit always wins over
             # the engine's generic ATR default — silently substituting the
             # global default would erase the reason the strategy chose that

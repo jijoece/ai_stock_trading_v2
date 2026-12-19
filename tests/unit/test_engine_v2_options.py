@@ -190,6 +190,25 @@ def test_limit_entry_still_ignores_its_entry_bar_stop():
     assert not [s for s in _sells(result) if s.market_date == _session(ENTRY_INDEX)]
 
 
+# A gap down to an open of 3: the engine's ATR stop, 3 - 2 x ATR(2) of 2, is -1. Only a market entry
+# can fill this far below the signal close; the v2 sweep crashed on it with an uncaught IndicatorError.
+GAP_DOWN = [*WARMUP, (3, 3.5, 2.5, 3), (3, 3.5, 2.5, 3)]
+
+
+@pytest.mark.parametrize("use_target", [False, True])
+def test_next_open_gap_down_keeps_a_valid_strategy_stop(use_target):
+    result = _run(GAP_DOWN, signal=_signal(stop="1"), entry_order="next_open", use_target=use_target)
+    [buy] = _buys(result)
+    assert (buy.market_date, buy.fill_price) == (_session(ENTRY_INDEX), D("3"))
+    assert not _reasons(result)
+
+
+def test_next_open_gap_down_without_a_strategy_stop_is_rejected_not_raised():
+    result = _run(GAP_DOWN, signal=_signal(stop=None), entry_order="next_open", use_target=False)
+    assert not result.fills
+    assert _reasons(result) == {"sig-AAA": "INVALID_ATR_RISK_LEVELS"}
+
+
 # AAA is bought on session 0 and held into the entry session; BBB signals for that session's open.
 _HELD_THEN_BBB = (
     EntrySignal(
