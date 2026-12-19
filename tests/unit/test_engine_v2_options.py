@@ -9,6 +9,7 @@ from decimal import Decimal
 
 import pytest
 
+from trading_research.analysis.indicators import IndicatorError
 from trading_research.backtesting.configuration import BacktestConfiguration
 from trading_research.backtesting.data_provider import FixtureHistoricalDataProvider
 from trading_research.backtesting.engine import _configuration_hash, _non_default_engine_options, run_backtest
@@ -207,6 +208,26 @@ def test_next_open_gap_down_without_a_strategy_stop_is_rejected_not_raised():
     result = _run(GAP_DOWN, signal=_signal(stop=None), entry_order="next_open", use_target=False)
     assert not result.fills
     assert _reasons(result) == {"sig-AAA": "INVALID_ATR_RISK_LEVELS"}
+
+
+@pytest.mark.parametrize("field", ["initial_stop_multiple", "initial_target_multiple"])
+@pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity"])
+def test_non_positive_or_non_finite_atr_multiples_are_refused(field, value):
+    with pytest.raises(BacktestError, match="multiple"):
+        _config(**{field: D(value)})  # type: ignore[arg-type]
+
+
+def test_only_the_gap_down_case_falls_back_to_the_strategy_stop():
+    # A zero target multiple that slipped past validation must still fail loudly on an ordinary (no gap)
+    # entry, even with a strategy stop, instead of entering with a target at the fill price.
+    config = _config(entry_order="next_open")
+    object.__setattr__(config, "initial_target_multiple", D("0"))
+    rows = [*WARMUP, FLAT, FLAT]
+    with pytest.raises(IndicatorError):
+        run_backtest(
+            configuration=config, data_provider=FixtureHistoricalDataProvider({"AAA": _bars(rows)}),
+            signals=(_signal(stop="94"),),
+        )
 
 
 # AAA is bought on session 0 and held into the entry session; BBB signals for that session's open.

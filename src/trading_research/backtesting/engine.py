@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import ROUND_FLOOR, Decimal
 
-from ..analysis.indicators import IndicatorError, OHLCBar, average_true_range, atr_risk_levels
+from ..analysis.indicators import OHLCBar, average_true_range, atr_risk_levels
 from ..evidence_providers.economic_calendar import evaluate_economic_event_blackout
 from ..hashing import ConfigHashError, hash_config
 from ..paper_books.lifecycle_state import calculate_partial_close_quantity
@@ -557,12 +557,14 @@ def run_backtest(
             fill_price = base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000"))
             if not market_entry and not config.entry_slippage_on_clamped_limit:
                 fill_price = min(signal.limit_price, fill_price)
-            try:
+            if fill_price - atr * config.initial_stop_multiple > 0:
+                # Any other invalid level (a bad multiple, say) still raises: the configuration
+                # refuses non-positive multiples, so reaching it here is a defect, not a signal to skip.
                 stop, target = atr_risk_levels(
                     entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
                     target_multiple=config.initial_target_multiple,
                 )
-            except IndicatorError:
+            else:
                 # Only a market entry can fill far enough below the signal close (a gap down) for the
                 # ATR stop to reach zero. A strategy stop replaces that stop below, so the entry stands
                 # with one; without one it is rejected rather than ending the whole run.
