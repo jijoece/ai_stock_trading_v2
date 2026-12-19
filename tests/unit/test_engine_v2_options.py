@@ -217,6 +217,13 @@ def test_non_positive_or_non_finite_atr_multiples_are_refused(field, value):
         _config(**{field: D(value)})  # type: ignore[arg-type]
 
 
+def test_limit_entry_with_a_non_positive_atr_stop_still_raises():
+    # The fallback is for a next_open gap only. A limit entry whose fill leaves the ATR stop at or below
+    # zero keeps its legacy failure, even with a valid strategy stop, so default-order results are unchanged.
+    with pytest.raises(IndicatorError):
+        _run(GAP_DOWN, signal=_signal(stop="1", limit="3"))
+
+
 def test_only_the_gap_down_case_falls_back_to_the_strategy_stop():
     # A zero target multiple that slipped past validation must still fail loudly on an ordinary (no gap)
     # entry, even with a strategy stop, instead of entering with a target at the fill price.

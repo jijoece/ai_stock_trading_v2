@@ -557,17 +557,18 @@ def run_backtest(
             fill_price = base_fill * (Decimal("1") + config.slippage_bps / Decimal("10000"))
             if not market_entry and not config.entry_slippage_on_clamped_limit:
                 fill_price = min(signal.limit_price, fill_price)
-            if fill_price - atr * config.initial_stop_multiple > 0:
+            if not market_entry or fill_price - atr * config.initial_stop_multiple > 0:
                 # Any other invalid level (a bad multiple, say) still raises: the configuration
                 # refuses non-positive multiples, so reaching it here is a defect, not a signal to skip.
+                # A limit entry keeps its legacy behaviour: a non-positive ATR stop raises here too.
                 stop, target = atr_risk_levels(
                     entry_price=fill_price, atr=atr, stop_multiple=config.initial_stop_multiple,
                     target_multiple=config.initial_target_multiple,
                 )
             else:
-                # Only a market entry can fill far enough below the signal close (a gap down) for the
-                # ATR stop to reach zero. A strategy stop replaces that stop below, so the entry stands
-                # with one; without one it is rejected rather than ending the whole run.
+                # A next_open entry that gapped down far enough for the ATR stop to reach zero. A strategy
+                # stop replaces that stop below, so the entry stands with one; without one it is rejected
+                # rather than ending the whole run.
                 if signal.initial_stop_reference is None:
                     rejected.append({"signal_id": signal.signal_id, "reason": "INVALID_ATR_RISK_LEVELS"})
                     continue
